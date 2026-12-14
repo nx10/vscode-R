@@ -180,10 +180,14 @@ runtime_start <- function(
     plot_backend %in% c("auto", "jgd") &&
     nzchar(Sys.getenv("JGD_SOCKET")) &&
     requireNamespace("jgd", quietly = TRUE)
-  # The built-in client requires the 2.x renderer schema, including descr.
-  has_httpgd <- plot_backend %in% c("auto", "httpgd") &&
-    requireNamespace("httpgd", quietly = TRUE) &&
-    package_version(getNamespaceVersion("httpgd")) >= "2.0.1"
+  # The viewer requests renderer=auto and resizes inactive devices, which
+  # need httpgd 3.0.0 (unigd 1.0.0 replays on the plot's own device).
+  httpgd_version <- if (
+    plot_backend %in% c("auto", "httpgd") && requireNamespace("httpgd", quietly = TRUE)
+  ) {
+    package_version(getNamespaceVersion("httpgd"))
+  }
+  has_httpgd <- !is.null(httpgd_version) && httpgd_version >= "3.0.0"
   selected_backend <- .select_plot_backend(plot_backend, has_httpgd, has_jgd)
   if (selected_backend == "jgd") {
     open_device <- jgd::jgd
@@ -344,12 +348,19 @@ runtime_start <- function(
         )
       } else if (plot_backend == "httpgd") {
         warning(
-          "[sess] Plot backend \"httpgd\" requires httpgd >= 2.0.1. ",
-          "Falling back to the standard plot viewer. ",
+          "[sess] Plot backend \"httpgd\" requires httpgd >= 3.0.0",
+          if (!is.null(httpgd_version)) paste0(" (found ", httpgd_version, ")"),
+          ". Falling back to the standard plot viewer. ",
           "Install or update httpgd, or change the r.plot.backend setting.",
           call. = FALSE
         )
       }
+    } else if (plot_backend == "auto" && !is.null(httpgd_version)) {
+      message(
+        "[sess] The httpgd plot viewer requires httpgd >= 3.0.0 (found ",
+        httpgd_version,
+        "). Using the standard plot viewer. Update httpgd to use it."
+      )
     }
 
     # Default to static plot capturing (Re-implementation based on legacy plot handler)

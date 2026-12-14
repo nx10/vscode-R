@@ -47,14 +47,20 @@ and resolution with `r.plot.jgd.exportWidth`, `r.plot.jgd.exportHeight`, and
 
 ## httpgd viewer
 
-Install `httpgd` to use its SVG-based interactive viewer:
+Install `httpgd` 3.0.0 or later to use its interactive viewer:
 
 ```r
 install.packages("httpgd")
 ```
 
 Select it explicitly with `"r.plot.backend": "httpgd"`, or leave the backend
-as `auto`. The viewer supports resizing, themes, plot history, hiding, zooming,
+as `auto`. With an older httpgd, vscode-R uses the standard viewer and asks you
+to update. The viewer supports resizing, themes, plot history, hiding, zooming,
 and export.
+
+Plots are shown as SVG, or as PNG at the screen's resolution when they have
+many elements (for example a scatter plot of many points), as httpgd chooses.
+With `"r.plot.defaults.colorTheme": "vscode"`, plots are always SVG, so the
+editor theme colors can apply.
 
 <img width="916" alt="plot viewer" src="https://user-images.githubusercontent.com/4662568/122624181-974bc680-d0d1-11eb-99a9-59a34e105ad8.png">

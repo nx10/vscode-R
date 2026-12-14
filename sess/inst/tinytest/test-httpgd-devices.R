@@ -1,4 +1,4 @@
-if (requireNamespace("httpgd", quietly = TRUE) && packageVersion("httpgd") >= "2.0.1") {
+if (requireNamespace("httpgd", quietly = TRUE) && packageVersion("httpgd") >= "3.0.0") {
   local({
     original_device <- grDevices::dev.cur()
     original_devices <- grDevices::dev.list()
@@ -68,7 +68,7 @@ if (requireNamespace("httpgd", quietly = TRUE) && packageVersion("httpgd") >= "2
   })
 }
 
-if (requireNamespace("httpgd", quietly = TRUE) && packageVersion("httpgd") >= "2.0.1") {
+if (requireNamespace("httpgd", quietly = TRUE) && packageVersion("httpgd") >= "3.0.0") {
   local({
     # A restored-device notification can fail after attach succeeds. No runtime
     # hooks or bindings may be installed after that failure cleans up the runtime.
