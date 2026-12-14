@@ -13,8 +13,10 @@ type JgdMetadata = Omit<JgdCheckpoint, 'sessions'> & {
         }
     >;
 };
+// 2: plots carry kind (svg|png) and dpr. 1 held svgp only and is migrated on read.
+const HTTPGD_CACHE_VERSION = 2;
 type HttpgdMetadata = Omit<HttpgdHistoryState, 'plots'> & {
-    cacheVersion: 1;
+    cacheVersion: 1 | typeof HTTPGD_CACHE_VERSION;
     plots: PersistentPlotReference[];
 };
 type Position = { deviceId: string; currentIndex: number };
@@ -42,7 +44,9 @@ export class PlotHistoryPersistence {
         this.cache.register(
             'httpgd',
             Object.values(httpgd ?? {}).flatMap((history) =>
-                history?.cacheVersion === 1 ? history.plots.map((plot) => plot.cacheKey) : [],
+                isHttpgdCacheVersion(history?.cacheVersion)
+                    ? history.plots.map((plot) => plot.cacheKey)
+                    : [],
             ),
         );
     }
@@ -157,15 +161,19 @@ export class PlotHistoryPersistence {
         }
         const histories: Record<string, unknown> = {};
         for (const [id, history] of Object.entries(value as Record<string, HttpgdMetadata>)) {
-            if (history?.cacheVersion !== 1) {
-                histories[id] = history;
+            if (!isHttpgdCacheVersion(history?.cacheVersion)) {
+                // Before the disk cache, SVGs were kept in workspaceState.
+                histories[id] =
+                    history && Array.isArray(history.plots)
+                        ? { ...history, plots: history.plots.map(migrateHttpgdPlot) }
+                        : history;
                 continue;
             }
             const plots: unknown[] = [];
             for (const reference of history.plots) {
                 const plot = await this.cache.read(reference);
                 if (plot) {
-                    plots.push(plot);
+                    plots.push(history.cacheVersion === 1 ? migrateHttpgdPlot(plot) : plot);
                 }
             }
             histories[id] = { ...history, plots };
@@ -183,13 +191,32 @@ export class PlotHistoryPersistence {
                     for (const plot of history.plots) {
                         plots.push(await put(plot));
                     }
-                    metadata[id] = { ...history, cacheVersion: 1, plots };
+                    metadata[id] = { ...history, cacheVersion: HTTPGD_CACHE_VERSION, plots };
                 }
                 return metadata;
             },
             (metadata) => this.context.workspaceState.update('r.plot.httpgdHistory', metadata),
         );
     }
+}
+
+function isHttpgdCacheVersion(value: unknown): value is HttpgdMetadata['cacheVersion'] {
+    return value === 1 || value === HTTPGD_CACHE_VERSION;
+}
+
+/** Plots saved before cache version 2: svgp at a devicePixelRatio of 1. */
+function migrateHttpgdPlot(plot: unknown): unknown {
+    if (!plot || typeof plot !== 'object') {
+        return plot;
+    }
+    const { resizeDeferred, ...rest } = plot as Record<string, unknown>;
+    return {
+        kind: 'svg',
+        dpr: 1,
+        ...rest,
+        // A deferred resize left the drawing at another size than recorded.
+        ...(resizeDeferred === true ? { storedSize: true } : {}),
+    };
 }
 
 function remapIndex(index: number, retained: number[]): number {

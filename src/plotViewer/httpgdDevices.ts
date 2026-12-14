@@ -2,6 +2,7 @@ import {
     HttpgdClient,
     HttpgdIdResponse,
     HttpgdPlotRequest,
+    HttpgdPlotResponse,
     HttpgdPlotsResponse,
     HttpgdRendererResponse,
 } from './httpgdClient';
@@ -14,6 +15,8 @@ interface Device {
     restoring: boolean;
     active: boolean;
     available: boolean;
+    // Delivered a snapshot since connecting: its server can render.
+    live: boolean;
     upid?: number;
 }
 
@@ -97,6 +100,7 @@ export class HttpgdDevices {
             restoring,
             active: false,
             available: true,
+            live: false,
         };
         this.devices.set(origin, device);
         device.client.onPlotsChanged((snapshot) => this.update(device, snapshot));
@@ -106,6 +110,7 @@ export class HttpgdDevices {
             }
             device.available = false;
             device.active = false;
+            device.live = false;
         });
         if (this.connected) {
             await device.client.connect();
@@ -137,6 +142,7 @@ export class HttpgdDevices {
         device.active = snapshot.state.active;
         const contentChanged = !device.available || device.upid !== snapshot.state.upid;
         device.available = true;
+        device.live = true;
         device.upid = snapshot.state.upid;
         if (device.active) {
             for (const other of this.devices.values()) {
@@ -268,6 +274,7 @@ export class HttpgdDevices {
         this.connected = false;
         for (const device of this.devices.values()) {
             device.restoring = true;
+            device.live = false;
             device.client.disconnect();
         }
     }
@@ -312,24 +319,26 @@ export class HttpgdDevices {
         return this.targets.get(id)?.device.available !== false;
     }
 
+    /** False until the device's server answers after (re)connecting. */
+    isLive(id: string): boolean {
+        return this.targets.get(id)?.device.live !== false;
+    }
+
     getRenderers(id?: string): HttpgdRendererResponse[] {
         return this.target(id).device.client.getRenderers();
     }
 
-    async getPlotText(request: HttpgdPlotRequest): Promise<string> {
-        return (await this.getPlotBytes(request)).toString('utf8');
+    // unigd >= 1.0.0 replays on the plot's own device, so inactive devices resize too.
+    async getPlot(request: HttpgdPlotRequest): Promise<HttpgdPlotResponse> {
+        const target = this.target(request.id);
+        const id = request.id === undefined ? undefined : target.id;
+        return target.device.client.getPlot({ ...request, id });
     }
 
     async getPlotBytes(request: HttpgdPlotRequest): Promise<Buffer> {
         const target = this.target(request.id);
-        const routed = { ...request, id: request.id === undefined ? undefined : target.id };
-        // unigd replays resize requests on R's current graphics device. For an
-        // inactive device, request its existing geometry and let SVG fit the
-        // panel; replaying here can blank this plot and draw into another device.
-        const dimensions = target.device.active
-            ? {}
-            : { width: undefined, height: undefined, zoom: undefined };
-        return target.device.client.getPlotBytes({ ...routed, ...dimensions });
+        const id = request.id === undefined ? undefined : target.id;
+        return target.device.client.getPlotBytes({ ...request, id });
     }
 
     async removePlot(request: { id: string }): Promise<void> {

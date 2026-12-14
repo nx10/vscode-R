@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { Duplex } from 'node:stream';
 import { createServer, Server, ServerResponse } from 'node:http';
 import { AddressInfo } from 'node:net';
-import { HttpgdClient, HttpgdState } from '../../plotViewer/httpgdClient';
+import { HttpgdClient, HttpgdState, httpgdStatus } from '../../plotViewer/httpgdClient';
 
 const nativeWebSocket = globalThis.WebSocket;
 
@@ -51,6 +51,10 @@ suite('Internal httpgd client', () => {
     let holdPlots: boolean;
     let invalidPlots: boolean;
     let notifications: string[][];
+    let autoRenderer: 'svgp' | 'png';
+    let storedSize: boolean;
+    let removeStatuses: number[];
+    let serverVersion: string | undefined;
     const binary = Buffer.from([0, 255, 128, 13, 10]);
 
     setup(async () => {
@@ -60,6 +64,10 @@ suite('Internal httpgd client', () => {
         held = [];
         holdPlots = invalidPlots = false;
         notifications = [];
+        autoRenderer = 'svgp';
+        storedSize = false;
+        removeStatuses = [];
+        serverVersion = undefined;
         TestWebSocket.instances = [];
         globalThis.WebSocket = TestWebSocket as unknown as typeof WebSocket;
         server = createServer((request, response) => {
@@ -92,10 +100,21 @@ suite('Internal httpgd client', () => {
                         renderers: [{ id: 'svgp', name: 'SVG', ext: '.svg', descr: 'SVG plot' }],
                     }),
                 );
+            } else if (url.pathname === '/info' && serverVersion) {
+                response.end(JSON.stringify({ id: 'server', version: serverVersion }));
             } else if (url.pathname === '/plot') {
-                response.end(
-                    url.searchParams.get('renderer') === 'svgp' ? '<svg>日本語</svg>' : binary,
-                );
+                const requested = url.searchParams.get('renderer');
+                const renderer = requested === 'auto' ? autoRenderer : requested;
+                const svg = renderer === 'svgp';
+                response.setHeader('Content-Type', svg ? 'image/svg+xml' : 'image/png');
+                response.setHeader('X-Httpgd-Renderer', renderer ?? 'svg');
+                if (storedSize) {
+                    response.setHeader('Cache-Control', 'no-store');
+                }
+                response.end(svg ? '<svg>日本語</svg>' : binary);
+            } else if (url.pathname === '/remove' && removeStatuses.length) {
+                response.writeHead(removeStatuses.shift()!);
+                response.end();
             } else if (url.pathname === '/remove') {
                 ids = ids.filter((id) => id !== url.searchParams.get('id'));
                 remote = { ...remote, upid: remote.upid + 1, hsize: ids.length };
@@ -131,16 +150,14 @@ suite('Internal httpgd client', () => {
         await client.connect();
         assert.deepStrictEqual(client.getPlots(), [{ id: '1' }]);
         assert.strictEqual(client.getRenderers()[0].id, 'svgp');
-        assert.strictEqual(
-            await client.getPlotText({
-                id: '1',
-                renderer: 'svgp',
-                width: 10.6,
-                height: 20.4,
-                zoom: 2,
-            }),
-            '<svg>日本語</svg>',
-        );
+        const plot = await client.getPlot({
+            id: '1',
+            renderer: 'svgp',
+            width: 10.6,
+            height: 20.4,
+            zoom: 2,
+        });
+        assert.strictEqual(plot.body.toString('utf8'), '<svg>日本語</svg>');
         assert.deepStrictEqual(await client.getPlotBytes({ id: '1', renderer: 'png' }), binary);
         assert.ok(
             requests.some(
@@ -193,7 +210,7 @@ suite('Internal httpgd client', () => {
         await new Promise<void>((resolve) => server.close(() => resolve()));
         // A pooled connection can be reset as the server closes; a fresh one is refused.
         await assert.rejects(
-            client.getPlotText({ id: '1' }),
+            client.getPlot({ id: '1' }),
             (error: NodeJS.ErrnoException) =>
                 error.code === 'ECONNREFUSED' || error.code === 'ECONNRESET',
         );
@@ -437,6 +454,81 @@ suite('Internal httpgd client', () => {
         assert.strictEqual(requests.length, count);
         assert.deepStrictEqual(notifications, [['1']]);
         await assert.rejects(client.getPlotBytes({ id: '1' }), /disconnected/);
+    });
+    test('requests renderer=auto inline and reports the chosen renderer and stored size', async () => {
+        await client.connect();
+        const request = {
+            id: '1',
+            renderer: 'auto',
+            inline: true,
+            width: 1600,
+            height: 1200,
+            zoom: 2,
+        };
+        const svg = await client.getPlot(request);
+        assert.strictEqual(svg.renderer, 'svgp');
+        assert.strictEqual(svg.contentType, 'image/svg+xml');
+        assert.strictEqual(svg.storedSize, false);
+        assert.ok(
+            requests.some(
+                ({ path }) =>
+                    path === '/plot?id=1&renderer=auto&inline=true&width=1600&height=1200&zoom=2',
+            ),
+        );
+        autoRenderer = 'png';
+        storedSize = true;
+        const png = await client.getPlot(request);
+        assert.strictEqual(png.renderer, 'png');
+        assert.strictEqual(png.contentType, 'image/png');
+        assert.deepStrictEqual(png.body, binary);
+        assert.strictEqual(png.storedSize, true);
+        await client.getPlot({ id: '1', renderer: 'svgp', inline: false });
+        assert.strictEqual(requests.at(-1)?.path, '/plot?id=1&renderer=svgp');
+    });
+    test('retries removal quietly while R is busy and treats a vanished plot as removed', async () => {
+        client = new HttpgdClient(origin, 'secret', {
+            pollIntervalMs: 20,
+            retryIntervalMs: 80,
+            webSocketTimeoutMs: 60,
+            removeRetryDelaysMs: [1, 1],
+        });
+        client.onPlotsChanged((value) => notifications.push(value.plots.map((plot) => plot.id)));
+        ids = ['1', '2'];
+        await client.connect();
+        removeStatuses = [503, 503];
+        await client.removePlot({ id: '1' });
+        assert.strictEqual(requests.filter(({ path }) => path === '/remove?id=1').length, 3);
+        assert.deepStrictEqual(client.getPlots(), [{ id: '2' }]);
+
+        removeStatuses = [404];
+        await client.removePlot({ id: '2' });
+        assert.deepStrictEqual(client.getPlots(), [{ id: '2' }]);
+
+        removeStatuses = [503, 503, 503];
+        await assert.rejects(
+            client.removePlot({ id: '2' }),
+            (error) => httpgdStatus(error) === 503,
+        );
+        removeStatuses = [500];
+        await assert.rejects(
+            client.removePlot({ id: '2' }),
+            (error) => httpgdStatus(error) === 500,
+        );
+    });
+    test('refuses httpgd 2.x and stops polling it', async () => {
+        serverVersion = 'httpgd 2.1.4';
+        await assert.rejects(
+            client.connect(),
+            /requires httpgd >= 3\.0\.0 \(found httpgd 2\.1\.4\)/,
+        );
+        const count = requests.length;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.strictEqual(requests.length, count);
+        assert.ok(!requests.some(({ path }) => path === '/plots'));
+
+        serverVersion = 'httpgd 3.0.0';
+        await client.connect();
+        assert.deepStrictEqual(client.getPlots(), [{ id: '1' }]);
     });
     test('rejects malformed protocol responses and recovers on polling', async () => {
         invalidPlots = true;

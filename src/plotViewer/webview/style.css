@@ -38,12 +38,23 @@ svg {
     width: 100%;
     height: 100%;
 }
+/* PNG plots come at device pixels; show them at CSS size, like SVG. */
+.plotImage {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    user-select: none;
+}
 
 /* Main plot area: */
+:root {
+    --plot-padding: 10px;
+}
 #largePlot {
     overflow-x: auto;
     overflow-y: hidden;
-    padding: 10px;
+    padding: var(--plot-padding);
     width: 100%;
     height: 100%;
 }

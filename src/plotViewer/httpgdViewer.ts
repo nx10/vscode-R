@@ -1,12 +1,19 @@
 import * as vscode from 'vscode';
-import { HttpgdIdResponse, HttpgdPlotId, HttpgdRendererId } from './httpgdClient';
+import {
+    HttpgdIdResponse,
+    HttpgdPlotId,
+    HttpgdPlotResponse,
+    HttpgdRendererId,
+    HttpgdRendererResponse,
+    httpgdStatus,
+} from './httpgdClient';
 import { HttpgdDevices, HttpgdPlotReference } from './httpgdDevices';
 import { PlotLifecycle } from './plotLifecycle';
 import { PlotViewerRegistry } from './plotViewerRegistry';
 import { PlotHistoryPersistence } from './plotHistoryPersistence';
 import {
     HttpgdPlot,
-    IHttpgdViewer,
+    HttpgdPlotKind,
     HttpgdViewerOptions,
     HttpgdHistoryState,
     HttpgdSelectionState,
@@ -72,6 +79,7 @@ function isHttpgdHistoryState(value: unknown): value is HttpgdHistoryState {
             (plot) =>
                 plot &&
                 typeof plot.id === 'string' &&
+                (plot.kind === 'svg' || plot.kind === 'png') &&
                 typeof plot.data === 'string' &&
                 Number.isFinite(plot.width) &&
                 plot.width > 0 &&
@@ -79,6 +87,8 @@ function isHttpgdHistoryState(value: unknown): value is HttpgdHistoryState {
                 plot.height > 0 &&
                 Number.isFinite(plot.zoom) &&
                 plot.zoom > 0 &&
+                Number.isFinite(plot.dpr) &&
+                plot.dpr > 0 &&
                 isPlotReference(plot.reference),
         )
     );
@@ -497,6 +507,7 @@ interface EjsData {
     asLocalPath: (relPath: string) => string;
     asWebViewPath: (localPath: string) => string;
     makeCommandUri: (command: string, ...args: unknown[]) => string;
+    plotHtml: (plot: HttpgdPlot<string>) => string;
     overwriteCssPath: string;
     plot?: HttpgdPlot<string>;
 }
@@ -514,7 +525,29 @@ interface PlotRefresh {
     changed?: ReadonlySet<string>;
 }
 
-export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
+function isConnectionError(error: unknown): boolean {
+    return ['ECONNREFUSED', 'ECONNRESET'].includes((error as NodeJS.ErrnoException)?.code ?? '');
+}
+
+function plotKind(response: HttpgdPlotResponse): HttpgdPlotKind {
+    const format = response.renderer ?? response.contentType ?? 'svg';
+    if (/png/i.test(format)) {
+        return 'png';
+    }
+    if (/svg/i.test(format)) {
+        return 'svg';
+    }
+    throw new Error(`Unexpected httpgd plot format: ${format}`);
+}
+
+/** Markup for the webview. PNGs come at device pixels and are shown at the plot's CSS size. */
+export function plotHtml(plot: HttpgdPlot<string>): string {
+    return plot.kind === 'png'
+        ? `<img class="plotImage" alt="" src="data:image/png;base64,${plot.data}">`
+        : plot.data;
+}
+
+export class HttpgdViewer implements PlotViewer {
     readonly id: string;
     readonly historyId: string;
     readonly parent: HttpgdManager;
@@ -602,6 +635,7 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
     customOverwriteCssPath?: string;
     viewHeight: number = 600;
     viewWidth: number = 800;
+    viewDpr: number = 1;
     readonly zoom0: number = 1;
     zoom: number = this.zoom0;
     protected resizeTimeout?: NodeJS.Timeout;
@@ -719,9 +753,7 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
             return;
         }
         void this.api.connect().catch((err) => {
-            const retainedUnavailable =
-                this.retainedPlots.length > 0 &&
-                ['ECONNREFUSED', 'ECONNRESET'].includes((err as NodeJS.ErrnoException)?.code ?? '');
+            const retainedUnavailable = this.retainedPlots.length > 0 && isConnectionError(err);
             if (
                 this.canRefresh &&
                 !retainedUnavailable &&
@@ -843,14 +875,7 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
     public async focusPlot(id?: HttpgdPlotId): Promise<void> {
         this.activePlot = id || this.activePlot;
         const plt = this.plots[this.activeIndex];
-        if (
-            plt &&
-            this.canRefresh &&
-            (plt.height !== this.viewHeight ||
-                plt.width !== this.viewWidth ||
-                plt.zoom !== this.zoom ||
-                (plt.resizeDeferred && this.api.isActive(plt.id) && this.api.isAvailable(plt.id)))
-        ) {
+        if (plt && this.canRefresh && this.needsRender(plt)) {
             await this.refreshPlots(this.api.getPlots());
         } else {
             this._focusPlot();
@@ -921,10 +946,14 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
                     try {
                         await this.api.removePlot({ id });
                     } catch (error) {
-                        if (this.api.isAvailable(id)) {
+                        if (!this.api.isAvailable(id)) {
+                            this.api.forgetPlot(id);
+                        } else if (httpgdStatus(error) === 503) {
+                            // R stayed busy through the retries; the plot stays hidden.
+                            console.warn('[Plot Viewer] httpgd could not remove a plot', error);
+                        } else {
                             throw error;
                         }
-                        this.api.forgetPlot(id);
                     }
                 }
             }
@@ -932,12 +961,41 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
     }
 
     public toggleStyle(force?: boolean): void {
-        this.stripStyles = force ?? !this.stripStyles;
+        const stripStyles = force ?? !this.stripStyles;
+        const changed = stripStyles !== this.stripStyles;
+        this.stripStyles = stripStyles;
         const msg: ToggleStyleMessage = {
             message: 'toggleStyle',
             useOverwrites: this.stripStyles,
         };
         this.postWebviewMessage(msg);
+        if (changed) {
+            // Fetch with the renderer the new style needs, PNGs first of all.
+            for (const plot of this.retainedPlots) {
+                if (plot.kind === 'png' || plot.id === this.activePlot) {
+                    this.stalePlots.add(plot.id);
+                }
+            }
+            void this.refreshPlots(this.api.getPlots()).catch((err) =>
+                this.reportRefreshError(err),
+            );
+        }
+    }
+
+    /** The overwrites restyle inline SVG, which PNG would bypass. */
+    get renderer(): 'auto' | 'svgp' {
+        return this.stripStyles ? 'svgp' : 'auto';
+    }
+
+    protected needsRender(plot: HttpgdPlot<string>): boolean {
+        return (
+            plot.height !== this.viewHeight ||
+            plot.width !== this.viewWidth ||
+            plot.zoom !== this.zoom ||
+            plot.dpr !== this.viewDpr ||
+            !!plot.storedSize ||
+            (this.stripStyles && plot.kind === 'png')
+        );
     }
 
     public toggleFullWindow(force?: boolean): void {
@@ -997,10 +1055,16 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
         return this.plots.findIndex((plt: HttpgdPlot<string>) => plt.id === id);
     }
 
-    protected handleResize(height: number, width: number, userTriggered: boolean = false): void {
+    protected handleResize(
+        height: number,
+        width: number,
+        userTriggered: boolean = false,
+        dpr: number = this.viewDpr,
+    ): void {
         // Keep viewport changes while disconnected for the reconnect snapshot.
         this.viewHeight = height;
         this.viewWidth = width;
+        this.viewDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
         if (!this.canRefresh) {
             return;
         }
@@ -1034,7 +1098,17 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
             return;
         }
         const generation = this.requestGeneration;
-        const plt = await this.getPlotContent(id, this.viewWidth, this.viewHeight, this.zoom);
+        let plt: HttpgdPlot<string>;
+        try {
+            plt = await this.getPlotContent(id, this.viewWidth, this.viewHeight, this.zoom);
+        } catch (error) {
+            if (httpgdStatus(error) === 404) {
+                // Removed in R since the last snapshot.
+                this.api.forgetPlot(id);
+                return;
+            }
+            throw error;
+        }
         if (!this.canRefresh || generation !== this.requestGeneration) {
             return;
         }
@@ -1172,9 +1246,9 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
                 force ||
                 !plot ||
                 this.stalePlots.has(id) ||
-                (id === this.activePlot &&
-                    (!changed ||
-                        (plot.resizeDeferred && this.api.isActive(id) && this.api.isAvailable(id))))
+                // httpgd notifies once R is idle again.
+                (plot.storedSize && this.api.isLive(id)) ||
+                (id === this.activePlot && (!changed || this.needsRender(plot)))
             );
         });
         const results = await Promise.allSettled(
@@ -1198,6 +1272,13 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
                 refreshed.set(id, result.value);
                 this.stalePlots.delete(id);
                 this.failedPlots.delete(id);
+            } else if (httpgdStatus(result.reason) === 404) {
+                // Removed in R since the snapshot: drop it without an error.
+                incoming.delete(id);
+                existing.delete(id);
+                this.stalePlots.delete(id);
+                this.failedPlots.delete(id);
+                this.api.forgetPlot(id);
             } else {
                 if (!this.failedPlots.has(id)) {
                     this.reportRefreshError(result.reason);
@@ -1261,7 +1342,7 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
         const msg: UpdatePlotMessage = {
             message: 'updatePlot',
             plotId: plt.id,
-            svg: plt.data,
+            html: plotHtml(plt),
         };
         this.postWebviewMessage(msg);
     }
@@ -1284,54 +1365,45 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
         zoom: number,
         cached: HttpgdPlot<string> | null = this.plots.find((plot) => plot.id === id) ?? null,
     ): Promise<HttpgdPlot<string>> {
-        const active = this.api.isActive(id);
-        const scaled = cached && {
-            ...cached,
-            width,
-            height,
-            zoom,
-            resizeDeferred:
-                cached.resizeDeferred ||
-                cached.width !== width ||
-                cached.height !== height ||
-                cached.zoom !== zoom,
-        };
-        if (scaled && (!this.api.isAvailable(id) || (!active && !this.stalePlots.has(id)))) {
-            // Unchanged inactive plots only need scaling. Changed content must
-            // still be fetched; HttpgdDevices omits resize arguments for it.
-            return scaled;
+        // Device pixels, like httpgd's own viewer: PNGs stay sharp at any devicePixelRatio.
+        const dpr = this.viewDpr;
+        // A drawing that cannot be rendered now is shown scaled, and rendered
+        // again once its server answers.
+        const retained = (plot: HttpgdPlot<string>): HttpgdPlot<string> =>
+            plot.width === width && plot.height === height && plot.zoom === zoom && plot.dpr === dpr
+                ? plot
+                : { ...plot, width, height, zoom, dpr, storedSize: true };
+        if (cached && !this.api.isLive(id)) {
+            return retained(cached);
         }
-        const args = {
-            id: id,
-            height: height,
-            width: width,
-            zoom: zoom,
-            renderer: 'svgp',
-        };
-        let svg: string;
+        const renderer = this.renderer;
+        let response: HttpgdPlotResponse;
         try {
-            svg = await this.api.getPlotText(args);
+            response = await this.api.getPlot({
+                id,
+                renderer,
+                ...(renderer === 'auto' ? { inline: true } : {}),
+                width: Math.max(1, Math.round(width * dpr)),
+                height: Math.max(1, Math.round(height * dpr)),
+                zoom: zoom * dpr,
+            });
         } catch (error) {
-            if (
-                scaled &&
-                ['ECONNREFUSED', 'ECONNRESET'].includes(
-                    (error as NodeJS.ErrnoException)?.code ?? '',
-                )
-            ) {
-                return scaled;
+            if (cached && isConnectionError(error)) {
+                return retained(cached);
             }
             throw error;
         }
-        const plt: HttpgdPlot<string> = {
-            id: id,
-            data: svg,
-            height: height,
-            width: width,
-            zoom: zoom,
-            // Inactive-device requests omit geometry even when fetching changed content.
-            resizeDeferred: !active,
+        const kind = plotKind(response);
+        return {
+            id,
+            kind,
+            data: response.body.toString(kind === 'png' ? 'base64' : 'utf8'),
+            height,
+            width,
+            zoom,
+            dpr,
+            ...(response.storedSize ? { storedSize: true } : {}),
         };
-        return plt;
     }
 
     protected refreshHtml(): void {
@@ -1394,6 +1466,7 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
             asLocalPath: asLocalPath,
             asWebViewPath: asWebViewPath,
             makeCommandUri: makeWebviewCommandUriString,
+            plotHtml,
             overwriteCssPath: overwriteCssPath,
         };
     }
@@ -1424,7 +1497,7 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
         if (msg.message === 'log') {
             console.log(msg.body);
         } else if (msg.message === 'resize') {
-            this.handleResize(msg.height, msg.width, msg.userTriggered);
+            this.handleResize(msg.height, msg.width, msg.userTriggered, msg.dpr);
         }
     }
 
@@ -1444,8 +1517,12 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
             return;
         }
         const renderers = this.api.isAvailable(plot.id) ? [...this.api.getRenderers(id)] : [];
-        if (!renderers.some((renderer) => renderer.id === 'svgp')) {
-            renderers.push({ id: 'svgp', name: 'SVG', ext: 'svg', descr: 'Retained plot' });
+        const retainedRenderer: HttpgdRendererResponse =
+            plot.kind === 'png'
+                ? { id: 'png', name: 'PNG', ext: 'png', descr: 'Retained plot' }
+                : { id: 'svgp', name: 'SVG', ext: 'svg', descr: 'Retained plot' };
+        if (!renderers.some((renderer) => renderer.id === retainedRenderer.id)) {
+            renderers.push(retainedRenderer);
         }
         if (!rendererId) {
             const qpItems = renderers.map((renderer) => ({
@@ -1488,23 +1565,24 @@ export class HttpgdViewer implements IHttpgdViewer, PlotViewer {
             }
         }
         try {
-            const svg = rendererId === 'svgp' || rendererId === 'svg';
+            // The retained drawing stands in for its own format once the server is gone.
+            const retained =
+                plot.kind === 'png'
+                    ? rendererId === 'png'
+                    : rendererId === 'svgp' || rendererId === 'svg';
+            const retainedBytes = () =>
+                Buffer.from(plot.data, plot.kind === 'png' ? 'base64' : 'utf8');
             let bytes: Buffer;
-            if (svg && !this.api.isAvailable(plot.id)) {
-                bytes = Buffer.from(plot.data, 'utf8');
+            if (retained && !this.api.isAvailable(plot.id)) {
+                bytes = retainedBytes();
             } else {
                 try {
                     bytes = await this.api.getPlotBytes({ id, renderer: rendererId });
                 } catch (error) {
-                    if (
-                        !svg ||
-                        !['ECONNREFUSED', 'ECONNRESET'].includes(
-                            (error as NodeJS.ErrnoException)?.code ?? '',
-                        )
-                    ) {
+                    if (!retained || !isConnectionError(error)) {
                         throw error;
                     }
-                    bytes = Buffer.from(plot.data, 'utf8');
+                    bytes = retainedBytes();
                 }
             }
             await fs.promises.writeFile(outFile, bytes);

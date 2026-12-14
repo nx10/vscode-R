@@ -10,6 +10,7 @@ import {
 } from '../../plotViewer/persistentPlotCache';
 import { PlotHistoryPersistence } from '../../plotViewer/plotHistoryPersistence';
 import { PlotHistory, PlotFrame, PlotHistoryState } from '../../plotViewer/jgdPlotHistory';
+import type { HttpgdHistoryState } from '../../plotViewer/httpgdTypes';
 
 suite('Persistent workspace plot cache', () => {
     let directory: string;
@@ -255,7 +256,11 @@ suite('Persistent workspace plot cache', () => {
         assert.equal(restored.changed, true);
         assert.deepEqual(restored.state, legacy);
         await first.writeJgd(legacy);
-        await first.writeHttpgd(new Map([['http', svg]]));
+        const migrated = (await first.readHttpgd(values.get('r.plot.httpgdHistory'))) as {
+            http: HttpgdHistoryState;
+        };
+        assert.deepEqual(migrated.http.plots, [{ ...svg.plots[0], kind: 'svg', dpr: 1 }]);
+        await first.writeHttpgd(new Map([['http', migrated.http]]));
         const metadata = JSON.stringify([...values]);
         assert.ok(!metadata.includes('JGD_PAYLOAD'));
         assert.ok(!metadata.includes('SVG_PAYLOAD'));
@@ -264,9 +269,48 @@ suite('Persistent workspace plot cache', () => {
         const read = await reloaded.readJgd(saved);
         assert.deepEqual(read.state?.sessions, legacy.sessions);
         const http = (await reloaded.readHttpgd(values.get('r.plot.httpgdHistory'))) as {
-            http: typeof svg;
+            http: HttpgdHistoryState;
         };
-        assert.deepEqual(http.http.plots, svg.plots);
+        assert.deepEqual(http.http.plots, migrated.http.plots);
+    });
+
+    test('migrates cache version 1 httpgd plots and round-trips PNG plots in version 2', async () => {
+        const { values, storage } = fixture();
+        const reference = { origin: 'http://localhost:1234', id: '1' };
+        const v1 = { id: '1', data: '<svg/>', width: 800, height: 600, zoom: 1, reference };
+        await new PersistentPlotCache(path.join(directory, 'plot-cache')).write(
+            'httpgd',
+            async (put) => ({
+                http: {
+                    cacheVersion: 1,
+                    plots: [await put(v1), await put({ ...v1, id: '2', resizeDeferred: true })],
+                },
+            }),
+            (metadata) => {
+                values.set('r.plot.httpgdHistory', metadata);
+                return Promise.resolve();
+            },
+        );
+        const first = storage();
+        const read = (await first.readHttpgd(values.get('r.plot.httpgdHistory'))) as {
+            http: HttpgdHistoryState;
+        };
+        assert.deepEqual(read.http.plots, [
+            { ...v1, kind: 'svg', dpr: 1 },
+            { ...v1, id: '2', kind: 'svg', dpr: 1, storedSize: true },
+        ]);
+
+        const png = { ...v1, id: '3', kind: 'png' as const, data: 'iVBORw0KGgo=', dpr: 2 };
+        await first.writeHttpgd(new Map([['http', { plots: [...read.http.plots, png] }]]));
+        const metadata = values.get('r.plot.httpgdHistory') as Record<
+            string,
+            { cacheVersion: number }
+        >;
+        assert.equal(metadata.http.cacheVersion, 2);
+        const reloaded = (await storage().readHttpgd(metadata)) as { http: HttpgdHistoryState };
+        assert.deepEqual(reloaded.http.plots, [...read.http.plots, png]);
+        // Version 1 payloads are released once version 2 is written.
+        assert.equal((await fs.readdir(path.join(directory, 'plot-cache'))).length, 3);
     });
 
     test('missing JGD frames preserve cross-device order and remap the selected position', async () => {

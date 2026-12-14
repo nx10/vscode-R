@@ -35,8 +35,8 @@ suite('httpgd session history', () => {
         sandbox.stub(HttpgdClient.prototype, 'refreshState').resolves();
         disconnect = sandbox.stub(HttpgdClient.prototype, 'disconnect');
         bytes = sandbox
-            .stub(HttpgdClient.prototype, 'getPlotBytes')
-            .resolves(Buffer.from('<svg/>'));
+            .stub(HttpgdClient.prototype, 'getPlot')
+            .resolves({ body: Buffer.from('<svg/>'), renderer: 'svgp', storedSize: false });
         remove = sandbox.stub(HttpgdClient.prototype, 'removePlot').resolves();
         session = new HttpgdDevices('http://localhost:1234', 'first');
         await session.connect();
@@ -65,19 +65,19 @@ suite('httpgd session history', () => {
             [1, 1, '1'],
             [2, 0, '2'],
         ] as const) {
-            await session.getPlotBytes({
+            await session.getPlot({
                 id: ids[index],
                 renderer: 'png',
                 width: 900,
                 height: 700,
             });
             assert.equal(bytes.lastCall.thisValue, clients[client]);
+            // Inactive devices resize too: unigd >= 1.0.0 replays on the plot's own device.
             assert.deepEqual(bytes.lastCall.args[0], {
                 id: rawId,
                 renderer: 'png',
-                ...(client === 1
-                    ? { width: undefined, height: undefined, zoom: undefined }
-                    : { width: 900, height: 700 }),
+                width: 900,
+                height: 700,
             });
         }
         assert.equal(session.plotConnection(ids[1]).token, 'second');
@@ -104,7 +104,7 @@ suite('httpgd session history', () => {
         const after = session.getPlots();
         assert.equal(after.length, 2);
         assert.notEqual(after[1].id, before[1].id);
-        await session.getPlotText({ id: after[1].id });
+        await session.getPlot({ id: after[1].id });
         assert.equal(bytes.lastCall.thisValue, clients[2]);
         assert.equal(session.plotConnection(after[1].id).token, 'replacement');
     });
@@ -196,8 +196,11 @@ suite('httpgd session history', () => {
             session.getPlots().map(({ id }) => id),
             ids,
         );
+        assert.equal(session.isLive(ids[2]), false);
+        assert.equal(session.isLive(ids[1]), true);
         publish(0, ['1', '2']);
         assert.equal(session.isAvailable(ids[2]), true);
+        assert.equal(session.isLive(ids[2]), true);
         session.forgetPlot(ids[0]);
         assert.deepEqual(
             session.getPlots().map(({ id }) => id),
@@ -215,6 +218,9 @@ suite('httpgd session history', () => {
         ];
         session.restorePlots(saved);
         await session.connect();
+        // Restored drawings are not rendered before their server answers.
+        assert.equal(session.isLive('first-plot'), false);
+        assert.equal(session.isLive('second-plot'), false);
         unavailable.get(clients[1])!();
         publish(2, ['1']);
         assert.deepEqual(

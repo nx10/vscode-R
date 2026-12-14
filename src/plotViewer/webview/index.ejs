@@ -10,8 +10,8 @@
 
 <body>
     <div id="session-info"><%- sessionHtml %></div>
-    <div id="largePlot" style="height: <%= plotHeight %>px" plotId=<%- largePlot?.id || '' %>>
-        <%- largePlot?.data %>
+    <div id="largePlot" style="height: calc(<%= plotHeight %>px + 2 * var(--plot-padding))" plotId=<%- largePlot?.id || '' %>>
+        <%- largePlot ? plotHtml(largePlot) : '' %>
     </div>
     <div id="handler"> </div>
     <div id="smallPlots" class="<%- previewPlotLayout%>">

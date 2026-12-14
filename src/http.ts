@@ -1,4 +1,4 @@
-import http, { IncomingMessage } from 'node:http';
+import http, { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import https from 'node:https';
 import { promisify } from 'node:util';
 import { gunzip, inflate, inflateRaw, brotliDecompress } from 'node:zlib';
@@ -12,6 +12,7 @@ export interface HttpTextResponse {
 export interface HttpResponse {
     status: number;
     url: string;
+    headers: IncomingHttpHeaders;
     body: Buffer;
 }
 
@@ -114,6 +115,6 @@ export async function getHttpResponse(
             }
         }
         options.signal?.throwIfAborted();
-        return { status, url: current.href, body };
+        return { status, url: current.href, headers: response.headers, body };
     }
 }

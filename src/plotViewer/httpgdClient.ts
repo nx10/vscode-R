@@ -1,4 +1,4 @@
-import { getHttpResponse } from '../http';
+import { getHttpResponse, HttpResponse } from '../http';
 
 export type HttpgdPlotId = string;
 export type HttpgdRendererId = string;
@@ -23,15 +23,50 @@ export interface HttpgdRendererResponse {
 export interface HttpgdPlotRequest {
     id?: string;
     renderer?: string;
+    // Portable SVG for `renderer=auto` (httpgd >= 3.0.0).
+    inline?: boolean;
     width?: number;
     height?: number;
     zoom?: number;
 }
+export interface HttpgdPlotResponse {
+    body: Buffer;
+    contentType?: string;
+    // The renderer httpgd used, which `auto` resolves.
+    renderer?: string;
+    // R was busy: the plot has its stored size instead of the requested one.
+    storedSize: boolean;
+}
+
+/** A non-200 httpgd response. 503: R is busy. 404: the plot or renderer does not exist. */
+export class HttpgdHttpError extends Error {
+    constructor(readonly status: number) {
+        super(`httpgd request failed (${status})`);
+        this.name = 'HttpgdHttpError';
+    }
+}
+
+export function httpgdStatus(error: unknown): number | undefined {
+    return error instanceof HttpgdHttpError ? error.status : undefined;
+}
+
+export const HTTPGD_MIN_VERSION = '3.0.0';
+
+export class HttpgdVersionError extends Error {
+    constructor(version: string) {
+        super(
+            `The plot viewer requires httpgd >= ${HTTPGD_MIN_VERSION} (found ${version}). Update httpgd in R.`,
+        );
+        this.name = 'HttpgdVersionError';
+    }
+}
+const REMOVE_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000, 8000];
 
 interface ClientOptions {
     pollIntervalMs?: number;
     retryIntervalMs?: number;
     webSocketTimeoutMs?: number;
+    removeRetryDelaysMs?: number[];
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -59,6 +94,7 @@ export class HttpgdClient {
     private readonly pollInterval: number;
     private readonly retryInterval: number;
     private readonly webSocketTimeout: number;
+    private readonly removeRetryDelays: number[];
     private controller?: AbortController;
     private socket?: WebSocket;
     private pollTimer?: NodeJS.Timeout;
@@ -80,6 +116,7 @@ export class HttpgdClient {
         this.pollInterval = options.pollIntervalMs ?? 500;
         this.retryInterval = options.retryIntervalMs ?? 15000;
         this.webSocketTimeout = options.webSocketTimeoutMs ?? 5000;
+        this.removeRetryDelays = options.removeRetryDelaysMs ?? REMOVE_RETRY_DELAYS_MS;
     }
 
     public async connect(): Promise<void> {
@@ -90,6 +127,11 @@ export class HttpgdClient {
         try {
             await this.loadRenderers();
             await this.refreshPlots();
+        } catch (error) {
+            if (error instanceof HttpgdVersionError) {
+                this.disconnect();
+            }
+            throw error;
         } finally {
             if (this.controller && !this.controller.signal.aborted) {
                 this.openWebSocket();
@@ -124,30 +166,95 @@ export class HttpgdClient {
         await this.updateState(await this.json(this.url('/state')));
     }
 
-    public async getPlotText(request: HttpgdPlotRequest): Promise<string> {
-        return (await this.getPlotBytes(request)).toString('utf8');
-    }
-
-    public async getPlotBytes(request: HttpgdPlotRequest): Promise<Buffer> {
+    public async getPlot(request: HttpgdPlotRequest): Promise<HttpgdPlotResponse> {
         const url = this.url('/plot');
         for (const [name, value] of Object.entries(request) as [
             string,
-            string | number | undefined,
+            string | number | boolean | undefined,
         ][]) {
-            if (value !== undefined) {
-                const parameter =
-                    name === 'width' || name === 'height' ? Math.round(Number(value)) : value;
-                url.searchParams.set(name, String(parameter));
+            if (value === undefined || value === false) {
+                continue;
             }
+            const parameter =
+                name === 'width' || name === 'height' ? Math.round(Number(value)) : value;
+            url.searchParams.set(name, String(parameter));
         }
-        return this.request(url);
+        const response = await this.response(url);
+        const header = (name: string) => {
+            const value = response.headers[name];
+            return Array.isArray(value) ? value[0] : value;
+        };
+        return {
+            body: response.body,
+            contentType: header('content-type'),
+            renderer: header('x-httpgd-renderer'),
+            storedSize: /\bno-store\b/i.test(header('cache-control') ?? ''),
+        };
     }
 
+    public async getPlotBytes(request: HttpgdPlotRequest): Promise<Buffer> {
+        return (await this.getPlot(request)).body;
+    }
+
+    /** Retries quietly while R is busy (503). A plot that is already gone (404) counts as removed. */
     public async removePlot(request: { id: string }): Promise<void> {
         const url = this.url('/remove');
         url.searchParams.set('id', request.id);
-        state(await this.json(url));
+        for (let attempt = 0; ; attempt++) {
+            try {
+                state(await this.json(url));
+                break;
+            } catch (error) {
+                const status = httpgdStatus(error);
+                if (status === 404) {
+                    break;
+                }
+                if (status !== 503 || attempt >= this.removeRetryDelays.length) {
+                    throw error;
+                }
+                await this.wait(this.removeRetryDelays[attempt]);
+            }
+        }
         await this.refreshPlots();
+    }
+
+    private wait(ms: number): Promise<void> {
+        const signal = this.controller?.signal;
+        return new Promise((resolve, reject) => {
+            if (!signal || signal.aborted) {
+                reject(new Error('httpgd client is disconnected'));
+                return;
+            }
+            const done = () => {
+                signal.removeEventListener('abort', aborted);
+                resolve();
+            };
+            const aborted = () => {
+                clearTimeout(timer);
+                reject(new Error('httpgd client is disconnected'));
+            };
+            const timer = setTimeout(done, ms);
+            signal.addEventListener('abort', aborted, { once: true });
+        });
+    }
+
+    // httpgd 2.x answers `renderer=auto` with 404, which would read as vanished plots.
+    private async checkVersion(): Promise<void> {
+        let version: string | undefined;
+        try {
+            const value = await this.json(this.url('/info'));
+            version =
+                record(value) && typeof value.version === 'string' ? value.version : undefined;
+        } catch (error) {
+            // Only a version that /info names can rule a server out.
+            if (httpgdStatus(error) === undefined && !(error instanceof SyntaxError)) {
+                throw error;
+            }
+        }
+        const major = /^httpgd (\d+)\./.exec(version ?? '')?.[1];
+        if (major !== undefined && Number(major) < Number(HTTPGD_MIN_VERSION.split('.')[0])) {
+            throw new HttpgdVersionError(version!);
+        }
     }
 
     private url(path: string): URL {
@@ -155,6 +262,10 @@ export class HttpgdClient {
     }
 
     private async request(url: URL): Promise<Buffer> {
+        return (await this.response(url)).body;
+    }
+
+    private async response(url: URL): Promise<HttpResponse> {
         const signal = this.controller?.signal;
         if (!signal || signal.aborted) {
             throw new Error('httpgd client is disconnected');
@@ -181,9 +292,9 @@ export class HttpgdClient {
             throw error;
         }
         if (response.status !== 200) {
-            throw new Error(`httpgd request failed (${response.status})`);
+            throw new HttpgdHttpError(response.status);
         }
-        return response.body;
+        return response;
     }
 
     private async json(url: URL): Promise<unknown> {
@@ -191,6 +302,7 @@ export class HttpgdClient {
     }
 
     private async loadRenderers(): Promise<void> {
+        await this.checkVersion();
         const value = await this.json(this.url('/renderers'));
         if (!record(value) || !Array.isArray(value.renderers)) {
             throw new Error('Invalid httpgd renderers');
@@ -285,7 +397,11 @@ export class HttpgdClient {
             if (!this.socket && Date.now() >= this.retryAt) {
                 this.openWebSocket();
             }
-        } catch {
+        } catch (error) {
+            if (error instanceof HttpgdVersionError) {
+                this.disconnect();
+                return;
+            }
             delay = this.retryInterval;
         } finally {
             this.polling = false;

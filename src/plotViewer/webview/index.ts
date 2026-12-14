@@ -1,14 +1,3 @@
-interface Plot {
-    // unique ID for this plot (w.r.t. this connection/device)
-    id: string;
-
-    // svg of the plot
-    svg: string;
-
-    height?: number;
-    width?: number;
-}
-
 import { acquireVsCodeApi, ResizeMessage, InMessage, PreviewPlotLayout } from '../webviewMessages';
 import { initializeViewerSession } from '../../viewerSession';
 const vscode = acquireVsCodeApi() as { postMessage: (msg: any) => void };
@@ -17,6 +6,7 @@ initializeViewerSession(vscode);
 // globals
 let oldHeight = -1;
 let oldWidth = -1;
+let oldDpr = -1;
 
 const handler = document.querySelector('#handler') as HTMLDivElement;
 const largePlotDiv = document.querySelector('#largePlot') as HTMLDivElement;
@@ -38,32 +28,48 @@ let dragStartHeight = 0;
 let isFullWindow = false;
 
 function postResizeMessage(userTriggered: boolean = false) {
-    let newHeight = largePlotDiv.clientHeight;
-    let newWidth = largePlotDiv.clientWidth;
-    if (isFullWindow) {
-        newHeight = largePlotDiv.clientHeight;
-        newWidth = window.innerWidth;
-    }
-    if (userTriggered || newHeight !== oldHeight || newWidth !== oldWidth) {
+    // The plot fills the content box, so PNGs map 1:1 to device pixels.
+    const style = getComputedStyle(largePlotDiv);
+    const paddingX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+    const paddingY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+    const newHeight = Math.max(1, largePlotDiv.clientHeight - paddingY);
+    const newWidth = Math.max(
+        1,
+        (isFullWindow ? window.innerWidth : largePlotDiv.clientWidth) - paddingX,
+    );
+    const newDpr = window.devicePixelRatio || 1;
+    if (userTriggered || newHeight !== oldHeight || newWidth !== oldWidth || newDpr !== oldDpr) {
         const msg: ResizeMessage = {
             message: 'resize',
             height: newHeight,
             width: newWidth,
+            dpr: newDpr,
             userTriggered: userTriggered,
         };
         vscode.postMessage(msg);
         oldHeight = newHeight;
         oldWidth = newWidth;
+        oldDpr = newDpr;
     }
 }
+
+// Browser zoom and moving to another screen change devicePixelRatio.
+let dprQuery: MediaQueryList | undefined;
+function watchDpr(): void {
+    dprQuery?.removeEventListener('change', onDprChange);
+    dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    dprQuery.addEventListener('change', onDprChange);
+}
+function onDprChange(): void {
+    watchDpr();
+    postResizeMessage(true);
+}
+watchDpr();
 
 window.addEventListener('message', (ev: MessageEvent<InMessage>) => {
     const msg = ev.data;
     if (msg.message === 'updatePlot') {
-        updatePlot({
-            id: String(msg.plotId),
-            svg: msg.svg,
-        });
+        updatePlot(String(msg.plotId), msg.html);
     } else if (msg.message === 'focusPlot') {
         focusPlot(String(msg.plotId));
     } else if (msg.message === 'toggleStyle') {
@@ -105,18 +111,18 @@ function focusPlot(plotId: string): void {
     largePlotDiv.innerHTML = smallPlot.innerHTML;
 }
 
-function updatePlot(plt: Plot): void {
+function updatePlot(plotId: string, html: string): void {
     const smallPlots = getSmallPlots();
 
-    const ind = findIndex(plt.id, smallPlots);
+    const ind = findIndex(plotId, smallPlots);
     if (ind < 0) {
         return;
     }
 
-    smallPlots[ind].innerHTML = plt.svg;
+    smallPlots[ind].innerHTML = html;
 
     if (smallPlots[ind].classList.contains('active')) {
-        largePlotDiv.innerHTML = plt.svg;
+        largePlotDiv.innerHTML = html;
     }
 }
 

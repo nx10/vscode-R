@@ -4,7 +4,7 @@
     class="focusPlot <%- plot.id === activePlot ? 'active' : '' %> "
     plotId="<%- plot.id %>"
 >
-    <%- plot.data %>
+    <%- plotHtml(plot) %>
 </a>
 <a
     href="<%- makeCommandUri('r.plot.hidePlot', host, plot.id) %>"

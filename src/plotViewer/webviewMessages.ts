@@ -14,8 +14,10 @@ export interface IMessage {
 
 export interface ResizeMessage extends IMessage {
     message: 'resize';
+    // Plot area in CSS pixels
     height: number;
     width: number;
+    dpr: number;
     userTriggered: boolean;
 }
 export interface LogMessage extends IMessage {
@@ -27,7 +29,7 @@ export type OutMessage = ResizeMessage | LogMessage;
 
 export interface UpdatePlotMessage extends IMessage {
     message: 'updatePlot';
-    svg: string;
+    html: string;
     plotId: string;
 }
 

@@ -2,8 +2,8 @@ import * as assert from 'assert';
 import * as path from 'path';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
-import { HttpgdClient } from '../../plotViewer/httpgdClient';
-import { HttpgdManager, HttpgdViewer } from '../../plotViewer/httpgdViewer';
+import { HttpgdClient, HttpgdHttpError, HttpgdPlotResponse } from '../../plotViewer/httpgdClient';
+import { HttpgdManager, HttpgdViewer, plotHtml } from '../../plotViewer/httpgdViewer';
 import type { HttpgdPlot } from '../../plotViewer/httpgdTypes';
 import { mockExtensionContext } from '../common/mockvscode';
 import * as util from '../../util';
@@ -25,6 +25,39 @@ class LifecycleViewer extends HttpgdViewer {
         return this.refreshPlotsDelayed([{ id: '1' }]);
     }
 }
+
+class AutoViewer extends HttpgdViewer {
+    receivePlots(ids: string[], changed?: ReadonlySet<string>): Promise<void> {
+        return this.refreshPlots(
+            ids.map((id) => ({ id })),
+            false,
+            false,
+            undefined,
+            changed,
+        );
+    }
+    /** A webview resize, rendered at once. */
+    resize(width: number, height: number, dpr: number): Promise<void> {
+        this.handleResize(height, width, false, dpr);
+        clearTimeout(this.resizeTimeout);
+        this.resizeTimeout = undefined;
+        return this.resizePlot();
+    }
+}
+
+const svgPlot = (svg = '<svg/>'): HttpgdPlotResponse => ({
+    body: Buffer.from(svg),
+    contentType: 'image/svg+xml',
+    renderer: 'svgp',
+    storedSize: false,
+});
+const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const pngPlot = (storedSize = false): HttpgdPlotResponse => ({
+    body: pngBytes,
+    contentType: 'image/png',
+    renderer: 'png',
+    storedSize,
+});
 
 class TestViewer extends HttpgdViewer {
     seedPlots(plots: HttpgdPlot<string>[]): void {
@@ -72,12 +105,18 @@ suite('httpgd viewer requests', () => {
     test('focusing a correctly sized non-square plot does not request another render', async () => {
         const viewer = new TestViewer('localhost:1234', manager.viewerOptions);
         manager.registerViewer(viewer);
-        viewer.seedPlots([{ id: '1', data: '<svg/>', width: 800, height: 600, zoom: 1 }]);
+        viewer.seedPlots([
+            { id: '1', kind: 'svg', data: '<svg/>', width: 800, height: 600, zoom: 1, dpr: 1 },
+        ]);
         await viewer.focusPlot('1');
         assert.strictEqual(viewer.renderCount, 0);
         viewer.viewWidth = 900;
         await viewer.focusPlot('1');
         assert.strictEqual(viewer.renderCount, 1);
+        viewer.viewWidth = 800;
+        viewer.viewDpr = 2;
+        await viewer.focusPlot('1');
+        assert.strictEqual(viewer.renderCount, 2, 'a new devicePixelRatio renders again');
     });
 
     test('resizing uses its configured interval independently of plot refresh', async () => {
@@ -236,7 +275,7 @@ suite('httpgd viewer requests', () => {
     test('owning process exit deletes history and cancels queued work while leaving the rendered plot alone', async () => {
         const clock = sandbox.useFakeTimers();
         const state = lifetime();
-        const request = sandbox.stub(state.viewer.api, 'getPlotText').resolves('<svg/>');
+        const request = sandbox.stub(state.viewer.api, 'getPlot').resolves(svgPlot());
         const closePanel = sandbox.stub();
         const panel = { dispose: closePanel, webview: { html: '<svg/>' } };
         state.viewer.webviewPanel = panel as unknown as vscode.WebviewPanel;
@@ -273,19 +312,19 @@ suite('httpgd viewer requests', () => {
     test('reconnect renders at the viewport size received while disconnected despite a late old render', async () => {
         const clock = sandbox.useFakeTimers();
         const state = lifetime();
-        let finish!: (svg: string) => void;
-        const request = sandbox.stub(state.viewer.api, 'getPlotText');
+        let finish!: (plot: HttpgdPlotResponse) => void;
+        const request = sandbox.stub(state.viewer.api, 'getPlot');
         request.onFirstCall().returns(
-            new Promise<string>((resolve) => {
+            new Promise<HttpgdPlotResponse>((resolve) => {
                 finish = resolve;
             }),
         );
-        request.onSecondCall().resolves('<svg/>');
+        request.onSecondCall().resolves(svgPlot());
         state.viewer.resizeNow();
         state.resolve.returns(undefined);
         state.fire('disconnected');
         state.viewer.resizeTo(1200, 700);
-        finish('<svg/>');
+        finish(svgPlot());
         await clock.tickAsync(200);
         sinon.assert.calledOnce(request);
 
@@ -312,8 +351,8 @@ suite('httpgd viewer requests', () => {
         const clock = sandbox.useFakeTimers();
         const state = lifetime();
         let fail!: (error: Error) => void;
-        const request = sandbox.stub(state.viewer.api, 'getPlotText').returns(
-            new Promise<string>((_resolve, reject) => {
+        const request = sandbox.stub(state.viewer.api, 'getPlot').returns(
+            new Promise<HttpgdPlotResponse>((_resolve, reject) => {
                 fail = reject;
             }),
         );
@@ -339,5 +378,158 @@ suite('httpgd viewer requests', () => {
         state.viewer.resizeNow();
         await clock.tickAsync(0);
         sinon.assert.calledOnce(state.errors);
+    });
+
+    function autoViewer(stripStyles: boolean): AutoViewer {
+        const viewer = new AutoViewer('localhost:1234', {
+            ...manager.viewerOptions,
+            stripStyles,
+            restoring: true,
+            refreshTimeoutLength: 0,
+            resizeTimeoutLength: 60000,
+        });
+        manager.registerViewer(viewer);
+        return viewer;
+    }
+
+    test('requests renderer=auto in device pixels and keeps PNG plots as images', async () => {
+        const viewer = autoViewer(false);
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(pngPlot());
+        await viewer.resize(800, 600, 2);
+        await viewer.receivePlots(['1']);
+        assert.deepStrictEqual(render.lastCall.args[0], {
+            id: '1',
+            renderer: 'auto',
+            inline: true,
+            width: 1600,
+            height: 1200,
+            zoom: 2,
+        });
+        const plot = viewer.plots[0];
+        assert.deepStrictEqual(
+            {
+                kind: plot.kind,
+                width: plot.width,
+                height: plot.height,
+                zoom: plot.zoom,
+                dpr: plot.dpr,
+            },
+            { kind: 'png', width: 800, height: 600, zoom: 1, dpr: 2 },
+        );
+        assert.deepStrictEqual(Buffer.from(plot.data, 'base64'), pngBytes);
+        assert.ok(plotHtml(plot).startsWith('<img class="plotImage"'));
+        assert.ok(plotHtml(plot).includes(`src="data:image/png;base64,${plot.data}"`));
+
+        // A devicePixelRatio change alone renders again.
+        render.resolves(svgPlot('<svg>small</svg>'));
+        await viewer.resize(800, 600, 1);
+        assert.deepStrictEqual(render.lastCall.args[0], {
+            id: '1',
+            renderer: 'auto',
+            inline: true,
+            width: 800,
+            height: 600,
+            zoom: 1,
+        });
+        assert.strictEqual(viewer.plots[0].kind, 'svg');
+        assert.strictEqual(plotHtml(viewer.plots[0]), '<svg>small</svg>');
+    });
+
+    test('the vscode color theme requests svgp, also when toggled at runtime', async () => {
+        const viewer = autoViewer(true);
+        sandbox.stub(viewer.api, 'getPlots').returns([{ id: '1' }, { id: '2' }]);
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot());
+        await viewer.receivePlots(['1', '2']);
+        assert.ok(render.getCalls().every((call) => call.args[0].renderer === 'svgp'));
+        assert.ok(render.getCalls().every((call) => call.args[0].inline === undefined));
+
+        render.resetHistory();
+        render.resolves(pngPlot());
+        viewer.toggleStyle(false);
+        await viewer.receivePlots(['1', '2'], new Set());
+        // Only the shown plot is fetched again; others follow when focused.
+        sinon.assert.calledOnce(render);
+        assert.strictEqual(render.lastCall.args[0].id, '2');
+        assert.strictEqual(render.lastCall.args[0].renderer, 'auto');
+        assert.deepStrictEqual(
+            viewer.plots.map((plot) => plot.kind),
+            ['svg', 'png'],
+        );
+
+        // The style overwrites cannot restyle PNG: every PNG plot comes back as SVG.
+        render.resetHistory();
+        render.resolves(svgPlot());
+        viewer.toggleStyle(true);
+        await viewer.receivePlots(['1', '2'], new Set());
+        sinon.assert.calledOnce(render);
+        assert.deepStrictEqual(render.lastCall.args[0], {
+            id: '2',
+            renderer: 'svgp',
+            width: 800,
+            height: 600,
+            zoom: 1,
+        });
+        assert.deepStrictEqual(
+            viewer.plots.map((plot) => plot.kind),
+            ['svg', 'svg'],
+        );
+    });
+
+    test('a stored-size response is rendered again on the next update', async () => {
+        const viewer = autoViewer(false);
+        let busy = true;
+        const render = sandbox
+            .stub(viewer.api, 'getPlot')
+            .callsFake(({ id }) => Promise.resolve(id === '1' ? pngPlot(busy) : svgPlot()));
+        await viewer.receivePlots(['1', '2']);
+        assert.strictEqual(viewer.plots[0].storedSize, true);
+        assert.strictEqual(viewer.plots[1].storedSize, undefined);
+
+        // R is idle again: httpgd notifies, and only the stale plot is fetched.
+        render.resetHistory();
+        busy = false;
+        await viewer.receivePlots(['1', '2'], new Set());
+        sinon.assert.calledOnce(render);
+        assert.strictEqual(render.lastCall.args[0].id, '1');
+        assert.strictEqual(viewer.plots[0].storedSize, undefined);
+        await viewer.receivePlots(['1', '2'], new Set());
+        sinon.assert.calledOnce(render);
+    });
+
+    test('a plot that vanished from httpgd is dropped without an error', async () => {
+        const viewer = autoViewer(false);
+        const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
+        const forget = sandbox.spy(viewer.api, 'forgetPlot');
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot());
+        render.withArgs(sinon.match({ id: '2' })).rejects(new HttpgdHttpError(404));
+        await viewer.receivePlots(['1', '2', '3']);
+        assert.deepStrictEqual(
+            viewer.plots.map((plot) => plot.id),
+            ['1', '3'],
+        );
+        sinon.assert.calledOnceWithExactly(forget, '2');
+
+        render.withArgs(sinon.match({ id: '3' })).rejects(new HttpgdHttpError(404));
+        await viewer.resize(900, 600, 1);
+        sinon.assert.calledWithExactly(forget, '3');
+        sinon.assert.notCalled(errors);
+    });
+
+    test('closing a plot while R stays busy keeps it hidden without an error', async () => {
+        const viewer = autoViewer(false);
+        const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
+        sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot());
+        const remove = sandbox.stub(viewer.api, 'removePlot').rejects(new HttpgdHttpError(503));
+        await viewer.receivePlots(['1', '2']);
+        await viewer.closePlot('1');
+        sinon.assert.calledOnce(remove);
+        assert.deepStrictEqual(viewer.hiddenPlots, ['1']);
+        assert.deepStrictEqual(
+            viewer.plots.map((plot) => plot.id),
+            ['2'],
+        );
+        remove.rejects(new HttpgdHttpError(500));
+        await assert.rejects(viewer.closePlot('2'), /500/);
+        sinon.assert.notCalled(errors);
     });
 });

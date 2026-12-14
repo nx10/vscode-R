@@ -505,11 +505,12 @@ suite('Live R plot reconnect', function () {
                     );
                     await httpgd.connect();
                     assert.equal(httpgd.getPlots().length, 2);
-                    const svg = await httpgd.getPlotText({
+                    const plot = await httpgd.getPlot({
                         id: httpgd.getPlots()[1].id,
                         renderer: 'svgp',
                     });
-                    assert.ok(svg.includes('before reload'));
+                    assert.equal(plot.renderer, 'svgp');
+                    assert.ok(plot.body.toString('utf8').includes('before reload'));
                 } else {
                     assert.equal(
                         await until(

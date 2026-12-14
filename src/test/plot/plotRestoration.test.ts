@@ -12,7 +12,7 @@ import { CommonPlotManager } from '../../plotViewer';
 import { JgdManager } from '../../plotViewer/jgdViewer';
 import type { JgdMessage } from '../../plotViewer/jgdSocketServer';
 import type { PlotFrame, PlotHistoryState } from '../../plotViewer/jgdPlotHistory';
-import { HttpgdClient } from '../../plotViewer/httpgdClient';
+import { HttpgdClient, HttpgdPlotResponse } from '../../plotViewer/httpgdClient';
 import { HttpgdViewer } from '../../plotViewer/httpgdViewer';
 import type { HttpgdPlot } from '../../plotViewer/httpgdTypes';
 import { extensionContext } from '../../extension';
@@ -24,6 +24,12 @@ import { sessionProcessIdentity } from '../../sessionIdentity';
 import type { ViewerSessionSource } from '../../viewerSession';
 
 const createRealWebviewPanel = vscode.window.createWebviewPanel;
+
+const svgPlot = (svg: string): HttpgdPlotResponse => ({
+    body: Buffer.from(svg),
+    renderer: 'svgp',
+    storedSize: false,
+});
 const executeRealCommand = vscode.commands.executeCommand;
 
 async function prepareEditorLayout(): Promise<void> {
@@ -73,8 +79,11 @@ class LayoutViewer extends HttpgdViewer {
                 }
                 await new Promise(requestAnimationFrame);
                 const plot = document.getElementById('largePlot');
+                const style = getComputedStyle(plot);
+                const paddingX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+                const paddingY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
                 testApi.postMessage({ message: 'layout-inspection',
-                    width: plot.clientWidth, height: plot.clientHeight,
+                    width: plot.clientWidth, height: plot.clientHeight, paddingX, paddingY,
                     windowWidth: innerWidth, windowHeight: innerHeight,
                     fullWindow: document.body.classList.contains('fullWindow') });
             });
@@ -343,7 +352,7 @@ suite('Standalone plot restoration', () => {
         await value.showHttpgdPlot('http://localhost:1234', source);
         const httpgd = value.httpgdManager.viewers[0];
         RefreshViewer.prototype.seedPlots.call(httpgd, [
-            { id: '1', data: '<svg/>', width: 800, height: 600, zoom: 1 },
+            { id: '1', data: '<svg/>', width: 800, height: 600, zoom: 1, kind: 'svg', dpr: 1 },
         ]);
         httpgd.activePlot = '1';
         value.jgdManager.history.addPlot('device', frame('device'));
@@ -1456,7 +1465,7 @@ suite('Standalone plot restoration', () => {
             restoring: true,
         });
         value.httpgdManager.registerViewer(viewer);
-        sandbox.stub(viewer.api, 'getPlotText').resolves('<svg/>');
+        sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg/>'));
         await viewer.receivePlots(['1']);
         assert.strictEqual(panels.length, 0);
         await viewer.receivePlots(['1']);
@@ -1541,76 +1550,33 @@ suite('Standalone plot restoration', () => {
         sinon.assert.calledOnceWithExactly(replacementCommand, 'hidePlot', 'replacement-plot');
     });
 
-    test('httpgd reuses inactive geometry and applies its latest size once reactivated', async () => {
+    test('httpgd renders plots of inactive devices at the current view size', async () => {
         const value = await manager();
         const viewer = new RefreshViewer(
             'http://localhost:1234',
             value.httpgdManager.viewerOptions,
         );
         value.httpgdManager.registerViewer(viewer);
-        const active = sandbox.stub(viewer.api, 'isActive').returns(false);
-        const render = sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>original</svg>');
+        sandbox.stub(viewer.api, 'isActive').returns(false);
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg>original</svg>'));
         await viewer.receivePlots(['a'], new Set(['a']));
-        render.resolves('<svg>annotation</svg>');
+        render.resolves(svgPlot('<svg>annotation</svg>'));
         await viewer.receivePlots(['a'], new Set(['a']));
         assert.strictEqual(viewer.plots[0].data, '<svg>annotation</svg>');
         sinon.assert.calledTwice(render);
 
-        viewer.viewWidth = 900;
-        await viewer.receivePlots(['a']);
-        assert.strictEqual(viewer.plots[0].width, 900);
-        sinon.assert.calledTwice(render);
-
+        // unigd >= 1.0.0 replays on the plot's own device: no deferred geometry.
         viewer.viewWidth = 1000;
         viewer.viewHeight = 700;
         viewer.zoom = 1.2;
         await viewer.receivePlots(['a']);
-        sinon.assert.calledTwice(render);
-
-        // dev.set() changes activity without changing the drawing's update ID.
-        active.returns(true);
-        await viewer.receivePlots(['a'], new Set());
         sinon.assert.calledThrice(render);
         assert.deepStrictEqual(render.lastCall.args, [
             { id: 'a', width: 1000, height: 700, zoom: 1.2, renderer: 'svgp' },
         ]);
+        assert.strictEqual(viewer.plots[0].width, 1000);
         await viewer.receivePlots(['a'], new Set());
         sinon.assert.calledThrice(render);
-        active.returns(false);
-        await viewer.receivePlots(['a']);
-        active.returns(true);
-        await viewer.receivePlots(['a'], new Set());
-        sinon.assert.calledThrice(render);
-    });
-
-    test('httpgd defers background plot resizing until selected on its active device', async () => {
-        const value = await manager();
-        const viewer = new RefreshViewer(
-            'http://localhost:1234',
-            value.httpgdManager.viewerOptions,
-        );
-        value.httpgdManager.registerViewer(viewer);
-        const active = sandbox.stub(viewer.api, 'isActive').returns(false);
-        sandbox.stub(viewer.api, 'getPlots').returns([{ id: 'a' }, { id: 'b' }]);
-        const render = sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>retained</svg>');
-        await viewer.receivePlots(['a', 'b'], new Set(['a', 'b']));
-        viewer.viewWidth = 1000;
-        await viewer.focusPlot('a');
-        await viewer.focusPlot('b');
-        render.resetHistory();
-
-        active.returns(true);
-        await viewer.receivePlots(['a', 'b'], new Set());
-        sinon.assert.calledOnce(render);
-        assert.strictEqual(render.firstCall.args[0].id, 'b');
-        // Both cache entries already have the current viewport dimensions.
-        // Focusing the other plot must still replay its deferred geometry.
-        await viewer.focusPlot('a');
-        sinon.assert.calledTwice(render);
-        assert.strictEqual(render.lastCall.args[0].id, 'a');
-        await viewer.focusPlot('a');
-        await viewer.receivePlots(['a', 'b'], new Set());
-        sinon.assert.calledTwice(render);
     });
 
     test('httpgd commits healthy devices when a closed device has an uncached plot', async () => {
@@ -1621,7 +1587,7 @@ suite('Standalone plot restoration', () => {
         );
         value.httpgdManager.registerViewer(viewer);
         sandbox.stub(viewer.api, 'isActive').callsFake((id) => id.startsWith('b'));
-        const render = sandbox.stub(viewer.api, 'getPlotText').resolves('<svg/>');
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg/>'));
         const error = sandbox.stub(vscode.window, 'showErrorMessage');
         await viewer.receivePlots(['a1', 'b1'], new Set(['a1', 'b1']));
         const retained = viewer.plots[0];
@@ -1642,7 +1608,7 @@ suite('Standalone plot restoration', () => {
         sinon.assert.calledOnce(error);
 
         // An explicit refresh can recover a temporarily unavailable device.
-        render.withArgs(sinon.match({ id: 'a2' })).resolves('<svg>recovered</svg>');
+        render.withArgs(sinon.match({ id: 'a2' })).resolves(svgPlot('<svg>recovered</svg>'));
         await viewer.receivePlots(['a1', 'b1', 'a2', 'b2', 'b3'], new Set(), true);
         assert.ok(viewer.plots.some((plot) => plot.id === 'a2'));
     });
@@ -1655,7 +1621,7 @@ suite('Standalone plot restoration', () => {
         );
         value.httpgdManager.registerViewer(viewer);
         const active = sandbox.stub(viewer.api, 'isActive').returns(false);
-        const render = sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>original</svg>');
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg>original</svg>'));
         sandbox.stub(vscode.window, 'showErrorMessage');
         await viewer.receivePlots(['a'], new Set(['a']));
         render.rejects(new Error('temporarily unavailable'));
@@ -1665,7 +1631,7 @@ suite('Standalone plot restoration', () => {
         sinon.assert.calledTwice(render);
 
         active.returns(true);
-        render.resolves('<svg>annotation</svg>');
+        render.resolves(svgPlot('<svg>annotation</svg>'));
         await viewer.receivePlots(['a'], new Set());
         assert.strictEqual(viewer.plots[0].data, '<svg>annotation</svg>');
         sinon.assert.calledThrice(render);
@@ -1680,15 +1646,15 @@ suite('Standalone plot restoration', () => {
             value.httpgdManager.viewerOptions,
         );
         value.httpgdManager.registerViewer(viewer);
-        const gate = deferred<string>();
-        const render = sandbox.stub(viewer.api, 'getPlotText').resolves('<svg/>');
+        const gate = deferred<HttpgdPlotResponse>();
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg/>'));
         render.onFirstCall().returns(gate.promise);
         const first = viewer.receivePlots(['1']);
         await Promise.resolve();
         const second = viewer.receivePlots(['1', '2']);
         const third = viewer.receivePlots(['1', '2', '3']);
         sinon.assert.calledOnce(render);
-        gate.resolve('<svg/>');
+        gate.resolve(svgPlot('<svg/>'));
         await Promise.all([first, second, third]);
         assert.deepStrictEqual(
             viewer.plots.map((plot) => plot.id),
@@ -1875,25 +1841,25 @@ suite('Standalone plot restoration', () => {
             assert.ok(viewer.plots[1].data.includes('SECOND DEVICE'));
             await viewer.prevPlot();
             assert.strictEqual(viewer.activePlot, viewer.plots[0].id);
-            // A breaking change in unigd 1.0.0 shortened SVG numbers (920 instead of
-            // 920.00). Accept both forms so the test passes with unigd before and
-            // after 1.0.0.
-            const hasSvgSize = (data: string, attribute: 'width' | 'height', size: number) =>
-                new RegExp(`${attribute}="${size}(?:\\.00)?"`).test(data);
+            // Plots are requested in device pixels, so the SVG size scales with
+            // devicePixelRatio. unigd 1.0.0 writes 920 where earlier versions wrote 920.00.
+            const hasSvgSize = (
+                plot: HttpgdViewer['plots'][number],
+                attribute: 'width' | 'height',
+                size: number,
+            ) =>
+                new RegExp(`${attribute}="${Math.round(size * plot.dpr)}(?:\\.00)?"`).test(
+                    plot.data,
+                );
             viewer.viewWidth = 920;
             viewer.viewHeight = 680;
+            // The first device is inactive: unigd 1.0.0 still replays it at the new size.
             await viewer.focusPlot();
             assert.strictEqual(viewer.plots[0].width, 920);
+            assert.strictEqual(viewer.plots[0].kind, 'svg');
             assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
-            assert.ok(!hasSvgSize(viewer.plots[0].data, 'width', 920));
-            // Reactivation alone must apply the deferred size, without another
-            // resize event, new plot, or annotation to invalidate the drawing.
-            await evaluate('dev.set(first_device); "OK"');
-            await waitForValue(() =>
-                hasSvgSize(viewer.plots[0].data, 'width', 920) ? true : undefined,
-            );
-            assert.ok(hasSvgSize(viewer.plots[0].data, 'height', 680));
-            assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
+            assert.ok(hasSvgSize(viewer.plots[0], 'width', 920));
+            assert.ok(hasSvgSize(viewer.plots[0], 'height', 680));
             const file = path.join(directory, 'first.svg');
             await viewer.exportPlot(viewer.activePlot, 'svgp', file);
             assert.ok((await fs.readFile(file, 'utf8')).includes('FIRST DEVICE'));
@@ -1902,7 +1868,7 @@ suite('Standalone plot restoration', () => {
             assert.ok(viewer.plots[2].data.includes('THIRD PLOT'));
             viewer.viewWidth = 960;
             await viewer.focusPlot(viewer.plots[0].id);
-            assert.ok(hasSvgSize(viewer.plots[0].data, 'width', 960));
+            assert.ok(hasSvgSize(viewer.plots[0], 'width', 960));
             assert.ok(viewer.plots[0].data.includes('FIRST DEVICE'));
             panel!.dispose();
             const titles = (plots: HttpgdViewer['plots']) =>
@@ -2012,7 +1978,7 @@ suite('Standalone plot restoration', () => {
                 'closing a device preserves its rendered plot',
             );
             await process.evaluate('dev.off(); "OK"');
-            const render = sandbox.spy(viewer.api, 'getPlotText');
+            const render = sandbox.spy(viewer.api, 'getPlot');
             for (const width of [0.3, 0.5]) {
                 const before = viewer.viewWidth;
                 await layout(width);
@@ -2303,7 +2269,15 @@ suite('Standalone plot restoration', () => {
         const first = await manager();
         await first.showHttpgdPlot('http://localhost:1234/live?token=secret', source);
         RefreshViewer.prototype.seedPlots.call(first.httpgdManager.viewers[0], [
-            { id: '1', data: '<svg>not persisted</svg>', width: 400, height: 300, zoom: 1 },
+            {
+                id: '1',
+                data: '<svg>not persisted</svg>',
+                width: 400,
+                height: 300,
+                zoom: 1,
+                kind: 'svg',
+                dpr: 1,
+            },
         ]);
         await first.dispose();
         assert.ok(!JSON.stringify([...state.values()]).includes('secret'));
@@ -2318,9 +2292,9 @@ suite('Standalone plot restoration', () => {
         assert.strictEqual(viewer.token, 'secret');
         assert.deepStrictEqual(viewer.plots, []);
         RefreshViewer.prototype.seedPlots.call(viewer, [
-            { id: 'live', data: '<svg/>', width: 1, height: 1, zoom: 1 },
+            { id: 'live', data: '<svg/>', width: 1, height: 1, zoom: 1, kind: 'svg', dpr: 1 },
         ]);
-        const render = sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>fresh</svg>');
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg>fresh</svg>'));
         sandbox.stub(viewer.api, 'getPlots').returns([{ id: 'live' }]);
         await viewer.focusPlot('live');
         sinon.assert.called(render);
@@ -2338,6 +2312,8 @@ suite('Standalone plot restoration', () => {
                 height: number;
                 windowWidth: number;
                 windowHeight: number;
+                paddingX: number;
+                paddingY: number;
                 fullWindow: boolean;
             }
             let inspection: Layout | undefined;
@@ -2371,12 +2347,22 @@ suite('Standalone plot restoration', () => {
             const svg = (width: number, height: number) =>
                 `<svg xmlns="http://www.w3.org/2000/svg" class="httpgd" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="blue"/></svg>`;
             RefreshViewer.prototype.seedPlots.call(viewer, [
-                { id: '1', data: svg(800, 400), width: 800, height: 400, zoom: 1 },
+                {
+                    id: '1',
+                    data: svg(800, 400),
+                    width: 800,
+                    height: 400,
+                    zoom: 1,
+                    kind: 'svg',
+                    dpr: 1,
+                },
             ]);
             viewer.activePlot = '1';
             const render = sandbox
-                .stub(viewer.api, 'getPlotText')
-                .callsFake((request) => Promise.resolve(svg(request.width!, request.height!)));
+                .stub(viewer.api, 'getPlot')
+                .callsFake((request) =>
+                    Promise.resolve(svgPlot(svg(request.width!, request.height!))),
+                );
             const inspect = async (dragHeight?: number): Promise<Layout> => {
                 inspection = undefined;
                 await viewer.webviewPanel!.webview.postMessage({
@@ -2424,11 +2410,12 @@ suite('Standalone plot restoration', () => {
                     `height should shrink: ${enlarged.windowHeight} -> ${reopened.windowHeight}`,
                 );
                 assert.strictEqual(reopened.fullWindow, fullWindow);
+                // The plot size is the content box, without the padding.
                 assert.strictEqual(
                     viewer.viewWidth,
-                    fullWindow ? reopened.windowWidth : reopened.width,
+                    (fullWindow ? reopened.windowWidth : reopened.width) - reopened.paddingX,
                 );
-                assert.strictEqual(viewer.viewHeight, reopened.height);
+                assert.strictEqual(viewer.viewHeight, reopened.height - reopened.paddingY);
                 if (fullWindow) {
                     assert.strictEqual(reopened.height, reopened.windowHeight - 28);
                 } else {
@@ -3093,10 +3080,12 @@ suite('Standalone plot restoration', () => {
                     source,
                 });
                 value.httpgdManager.registerViewer(viewer);
-                const render = sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>first</svg>');
+                const render = sandbox
+                    .stub(viewer.api, 'getPlot')
+                    .resolves(svgPlot('<svg>first</svg>'));
                 await viewer.receivePlots(['a'], new Set(['a']));
                 panels[0].panel.dispose();
-                render.resolves('<svg>annotation</svg>');
+                render.resolves(svgPlot('<svg>annotation</svg>'));
                 await viewer.receivePlots(['a'], new Set(['a']));
                 assert.strictEqual(panels.length, 1);
                 assert.ok(viewer.plots[0].data.includes('annotation'));
@@ -3105,6 +3094,43 @@ suite('Standalone plot restoration', () => {
             assert.strictEqual(panels.length, 2, 'a new plot opens exactly one panel');
         });
     }
+
+    test('live httpgd shows a large plot as PNG, and as SVG for the vscode theme', async function () {
+        this.timeout(liveHttpgdTestTimeoutMs);
+        connect.callThrough();
+        const process = await startHttpgdR(this);
+        try {
+            const source = owner('live-httpgd-auto', String(process.r.pid));
+            source.host = os.hostname();
+            focus(source);
+            sandbox.stub(session, 'resolvePlotSession').returns(source);
+            const value = await manager();
+            const url = await process.evaluate(
+                'httpgd::hgd(silent=TRUE); set.seed(1); plot(rnorm(1e5), rnorm(1e5), pch=16, main="BIG"); httpgd::hgd_url()',
+            );
+            await value.showHttpgdPlot(url, source);
+            const viewer = value.httpgdManager.viewers[0];
+            await waitForValue(() => (viewer.plots.length === 1 ? true : undefined));
+            // The configuration fallback here is the vscode color theme: svgp only.
+            assert.strictEqual(viewer.renderer, 'svgp');
+            assert.strictEqual(viewer.plots[0].kind, 'svg');
+            assert.ok(viewer.plots[0].data.includes('class="httpgd"'));
+            viewer.toggleStyle(false);
+            await waitForValue(() => (viewer.plots[0].kind === 'png' ? true : undefined));
+            const png = Buffer.from(viewer.plots[0].data, 'base64');
+            assert.strictEqual(png.subarray(1, 4).toString('latin1'), 'PNG');
+            assert.strictEqual(png.readUInt32BE(16), Math.round(viewer.viewWidth * viewer.viewDpr));
+            await process.evaluate('plot(1:10, main="SMALL"); "OK"');
+            await waitForValue(() => (viewer.plots.length === 2 ? true : undefined));
+            assert.strictEqual(viewer.plots[1].kind, 'svg');
+            assert.ok(viewer.plots[1].data.includes('SMALL'));
+            viewer.toggleStyle(true);
+            await waitForValue(() => (viewer.plots[0].kind === 'svg' ? true : undefined));
+            assert.ok(viewer.plots[0].data.includes('BIG'));
+        } finally {
+            await process.dispose();
+        }
+    });
 
     test('live httpgd retains closed-device content, selection and hidden plots across reload', async function () {
         this.timeout(liveHttpgdTestTimeoutMs);
@@ -3153,7 +3179,7 @@ suite('Standalone plot restoration', () => {
                 live.plots.map((plot) => plot.id),
                 [firstId, otherId],
             );
-            const fetch = sandbox.spy(live.api, 'getPlotText');
+            const fetch = sandbox.spy(live.api, 'getPlot');
             live.viewWidth = 900;
             await live.focusPlot(otherId);
             await live.focusPlot(firstId);
@@ -3190,7 +3216,7 @@ suite('Standalone plot restoration', () => {
         viewer.api.restorePlots(
             ['a', 'b'].map((id) => ({ id, reference: { origin: viewer.origin, id } })),
         );
-        sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>retained</svg>');
+        sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg>retained</svg>'));
         await RefreshViewer.prototype.receivePlots.call(viewer, ['a', 'b'], new Set(['a', 'b']));
         await value.httpgdManager.saveConnections();
         const update = (
@@ -3217,7 +3243,7 @@ suite('Standalone plot restoration', () => {
         viewer.api.restorePlots(
             ids.map((id) => ({ id, reference: { origin: viewer.origin, id } })),
         );
-        sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>retained</svg>');
+        sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg>retained</svg>'));
         await RefreshViewer.prototype.receivePlots.call(viewer, ids, new Set(ids));
 
         const started = deferred<void>();
@@ -3256,7 +3282,7 @@ suite('Standalone plot restoration', () => {
         await value.showHttpgdPlot('http://localhost:1234', source);
         const viewer = value.httpgdManager.viewers[0];
         viewer.api.restorePlots([{ id: 'a', reference: { origin: viewer.origin, id: 'a' } }]);
-        sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>retained</svg>');
+        sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg>retained</svg>'));
         await RefreshViewer.prototype.receivePlots.call(viewer, ['a'], new Set(['a']));
         const started = deferred<void>();
         const finish = deferred<void>();
@@ -3289,8 +3315,8 @@ suite('Standalone plot restoration', () => {
         );
         value.httpgdManager.registerViewer(viewer);
         sandbox
-            .stub(viewer.api, 'getPlotText')
-            .callsFake(({ id }) => Promise.resolve(`<svg>${id}</svg>`));
+            .stub(viewer.api, 'getPlot')
+            .callsFake(({ id }) => Promise.resolve(svgPlot(`<svg>${id}</svg>`)));
         await viewer.receivePlots(['a', 'c']);
         await viewer.receivePlots(['a', 'b', 'c']);
         assert.deepStrictEqual(
@@ -3310,14 +3336,17 @@ suite('Standalone plot restoration', () => {
         );
         value.httpgdManager.registerViewer(viewer);
         viewer.api.restorePlots([{ id: 'a', reference: { origin: viewer.origin, id: 'a' } }]);
-        const render = sandbox.stub(viewer.api, 'getPlotText').resolves('<svg>first</svg>');
+        // The device delivers snapshots until it closes.
+        const live = sandbox.stub(viewer.api, 'isLive').returns(true);
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot('<svg>first</svg>'));
         await viewer.receivePlots(['a'], new Set(['a']));
         viewer.hidePlot('a');
-        render.resolves('<svg>annotation</svg>');
+        render.resolves(svgPlot('<svg>annotation</svg>'));
         await viewer.receivePlots(['a'], new Set(['a']));
         assert.strictEqual(viewer.plots.length, 0);
         assert.strictEqual(viewer.snapshotHistory().plots[0].data, '<svg>annotation</svg>');
         sandbox.stub(viewer.api, 'isAvailable').returns(false);
+        live.returns(false);
         render.resetHistory();
         viewer.resetPlots();
         await waitForValue(() => (viewer.plots.length === 1 ? true : undefined));
