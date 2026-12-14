@@ -558,11 +558,10 @@ suite('httpgd viewer requests', () => {
         sinon.assert.notCalled(render);
     });
 
-    test('a 404 for a plot httpgd still lists keeps the drawing and reports once', async () => {
+    test('a failed render keeps the plot in place; only the snapshot removes it', async () => {
         const viewer = autoViewer(false);
         const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
         const forget = sandbox.spy(viewer.api, 'forgetPlot');
-        const listed = sandbox.stub(viewer.api, 'isListed').resolves(true);
         let failing = false;
         let svg = '<svg>a</svg>';
         const render = sandbox
@@ -574,21 +573,14 @@ suite('httpgd viewer requests', () => {
             );
         await viewer.receivePlots(['1', '2']);
         const drawings = () => viewer.plots.map((plot) => [plot.id, plot.data]);
-        assert.deepStrictEqual(drawings(), [
-            ['1', '<svg>a</svg>'],
-            ['2', '<svg>a</svg>'],
-        ]);
 
-        // httpgd could not render it (e.g. a failed replay): one error, nothing dropped.
+        // A 404 for a plot the snapshot still lists (e.g. a failed replay):
+        // the drawing stays and the error is shown once.
         failing = true;
         await viewer.receivePlots(['1', '2'], new Set(['2']));
         await viewer.resize(900, 600, 1);
-        await viewer.resize(950, 600, 1);
-        // Updates without new content keep it failed; new content reports again.
         await viewer.receivePlots(['1', '2'], new Set());
-        sinon.assert.calledWithExactly(render, sinon.match({ id: '2', width: 950 }));
-        sinon.assert.calledWithExactly(listed, '2');
-        sinon.assert.notCalled(forget);
+        sinon.assert.calledWithExactly(render, sinon.match({ id: '2', width: 900 }));
         assert.deepStrictEqual(drawings(), [
             ['1', '<svg>a</svg>'],
             ['2', '<svg>a</svg>'],
@@ -598,16 +590,21 @@ suite('httpgd viewer requests', () => {
         // It renders again in place, not as a new plot at the end.
         failing = false;
         svg = '<svg>b</svg>';
-        await viewer.receivePlots(['1', '2'], new Set(['2']));
+        await viewer.receivePlots(['1', '2'], new Set());
         assert.deepStrictEqual(drawings(), [
             ['1', '<svg>a</svg>'],
             ['2', '<svg>b</svg>'],
         ]);
         assert.strictEqual(viewer.activePlot, '2');
-        // A later failure is new again.
+        // After a success, a new failure is reported again.
         failing = true;
-        await assert.rejects(viewer.resize(800, 600, 1), /404/);
-        sinon.assert.calledWithExactly(render, sinon.match({ id: '2', width: 800 }));
+        await viewer.resize(800, 600, 1);
+        sinon.assert.calledTwice(errors);
+
+        // Removal comes from the snapshot alone.
+        await viewer.receivePlots(['1']);
+        assert.deepStrictEqual(drawings(), [['1', '<svg>a</svg>']]);
+        sinon.assert.notCalled(forget);
     });
 
     test('a plot httpgd lists but cannot render is not requested in a loop', async () => {
@@ -673,7 +670,7 @@ suite('httpgd viewer requests', () => {
         }
     });
 
-    test('focusing a plot of an inactive device retries a failed resize', async () => {
+    test('focusing a plot of an inactive device retries a failed render', async () => {
         const viewer = autoViewer(false);
         sandbox.stub(vscode.window, 'showErrorMessage').resolves();
         sandbox.stub(viewer.api, 'isActive').callsFake((id) => id !== '1');
@@ -689,14 +686,21 @@ suite('httpgd viewer requests', () => {
         await viewer.receivePlots(['1', '2']);
         await viewer.focusPlot('1');
         busy = true;
-        await assert.rejects(viewer.resize(900, 600, 1), /503/);
+        await viewer.resize(900, 600, 1);
         assert.strictEqual(viewer.plots[0].width, 800);
         busy = false;
-        await viewer.focusPlot('2');
         render.resetHistory();
         await viewer.focusPlot('1');
         sinon.assert.calledWithExactly(render, sinon.match({ id: '1', width: 900 }));
         assert.strictEqual(viewer.plots[0].width, 900);
+
+        // Failed at the right size with stale content: focusing retries too.
+        busy = true;
+        await viewer.receivePlots(['1', '2'], new Set(['1']));
+        busy = false;
+        render.resetHistory();
+        await viewer.focusPlot('1');
+        sinon.assert.calledOnceWithExactly(render, sinon.match({ id: '1', width: 900 }));
     });
 
     test('an httpgd older than 3.0.0 is reported once with the update message', () => {
@@ -716,26 +720,6 @@ suite('httpgd viewer requests', () => {
             errors.firstCall.args[0],
             'The httpgd plot viewer requires httpgd >= 3.0.0 (found 2.1.4). Update httpgd to use it.',
         );
-    });
-
-    test('a plot that vanished from httpgd is dropped without an error', async () => {
-        const viewer = autoViewer(false);
-        const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
-        const forget = sandbox.spy(viewer.api, 'forgetPlot');
-        sandbox.stub(viewer.api, 'isListed').resolves(false);
-        const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot());
-        render.withArgs(sinon.match({ id: '2' })).rejects(new HttpgdHttpError(404));
-        await viewer.receivePlots(['1', '2', '3']);
-        assert.deepStrictEqual(
-            viewer.plots.map((plot) => plot.id),
-            ['1', '3'],
-        );
-        sinon.assert.calledOnceWithExactly(forget, '2');
-
-        render.withArgs(sinon.match({ id: '3' })).rejects(new HttpgdHttpError(404));
-        await viewer.resize(900, 600, 1);
-        sinon.assert.calledWithExactly(forget, '3');
-        sinon.assert.notCalled(errors);
     });
 
     test('closing a plot while R stays busy keeps it hidden without an error', async () => {

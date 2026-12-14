@@ -220,25 +220,6 @@ suite('httpgd session history', () => {
         );
     });
 
-    test('checks with the server whether a plot is still listed', async () => {
-        publish(0, ['1', '2']);
-        await session.addDevice('http://localhost:1235', 'second');
-        publish(1, ['1']);
-        const ids = session.getPlots().map(({ id }) => id);
-        const changes = sandbox.spy();
-        session.onPlotsChanged(changes);
-        sandbox.stub(HttpgdClient.prototype, 'listPlots').resolves([{ id: '1' }]);
-        assert.equal(await session.isListed(ids[2]), true);
-        assert.equal(await session.isListed(ids[1]), false);
-        assert.equal(await session.isListed('unknown'), false);
-        // Checking changes nothing; the viewer forgets a vanished plot.
-        sinon.assert.notCalled(changes);
-        assert.deepEqual(
-            session.getPlots().map(({ id }) => id),
-            ids,
-        );
-    });
-
     test('a device refused for its httpgd version keeps its plots and is reported', () => {
         publish(0, ['1']);
         const reported: string[] = [];

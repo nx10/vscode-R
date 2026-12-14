@@ -69,18 +69,6 @@ interface ClientOptions {
     removeRetryDelaysMs?: number[];
 }
 
-function plotIds(value: unknown): HttpgdIdResponse[] {
-    if (!record(value) || !Array.isArray(value.plots)) {
-        throw new Error('Invalid httpgd plots');
-    }
-    return value.plots.map((plot: unknown) => {
-        if (!record(plot) || typeof plot.id !== 'string') {
-            throw new Error('Invalid httpgd plot ID');
-        }
-        return { id: plot.id };
-    });
-}
-
 function record(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null;
 }
@@ -178,15 +166,6 @@ export class HttpgdClient {
         for (const listener of this.versionListeners) {
             listener(error);
         }
-    }
-
-    /** Fetches the server's current plot IDs. Does not notify listeners: a
-     * check must not trigger the refresh that asked for it. */
-    public async listPlots(): Promise<HttpgdIdResponse[]> {
-        if (!this.controller) {
-            throw new Error('httpgd is not connected');
-        }
-        return plotIds(await this.json(this.url('/plots')));
     }
 
     public getPlots(): HttpgdIdResponse[] {
@@ -375,8 +354,16 @@ export class HttpgdClient {
         while (this.refreshPending && this.controller) {
             this.refreshPending = false;
             const value = await this.json(this.url('/plots'));
-            const plots = plotIds(value);
-            this.snapshot = { state: state((value as Record<string, unknown>).state), plots };
+            if (!record(value) || !Array.isArray(value.plots)) {
+                throw new Error('Invalid httpgd plots');
+            }
+            const plots = value.plots.map((plot: unknown) => {
+                if (!record(plot) || typeof plot.id !== 'string') {
+                    throw new Error('Invalid httpgd plot ID');
+                }
+                return { id: plot.id };
+            });
+            this.snapshot = { state: state(value.state), plots };
             this.unavailable = false;
             // TODO: Revisit this notification boundary if httpgd and JGD viewer
             // updates are unified. Their transports remain separate for now.

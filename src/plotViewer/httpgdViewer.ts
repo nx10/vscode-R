@@ -919,7 +919,7 @@ export class HttpgdViewer implements PlotViewer {
     public async focusPlot(id?: HttpgdPlotId): Promise<void> {
         this.activePlot = id || this.activePlot;
         const plt = this.plots[this.activeIndex];
-        if (plt && this.canRefresh && this.needsRender(plt)) {
+        if (plt && this.canRefresh && (this.needsRender(plt) || this.stalePlots.has(plt.id))) {
             await this.refreshPlots(this.api.getPlots());
         } else {
             this._focusPlot();
@@ -1146,26 +1146,15 @@ export class HttpgdViewer implements PlotViewer {
         try {
             plt = await this.getPlotContent(id, this.viewWidth, this.viewHeight, this.zoom);
         } catch (error) {
-            if (await this.vanished(id, error)) {
-                return;
+            if (generation === this.requestGeneration) {
+                this.renderFailed(id, error);
             }
-            if (
-                !this.canRefresh ||
-                generation !== this.requestGeneration ||
-                (error instanceof Error && error.name === 'AbortError')
-            ) {
-                throw error;
-            }
-            // Keep the retained drawing and report a plot's failure once.
-            if (this.failedPlots.has(id)) {
-                return;
-            }
-            this.failedPlots.add(id);
-            throw error;
+            return;
         }
         if (!this.canRefresh || generation !== this.requestGeneration) {
             return;
         }
+        this.stalePlots.delete(id);
         this.failedPlots.delete(id);
         this.setPlots(this.retainedPlots.map((plot) => (plot.id === id ? plt : plot)));
         this.parent.scheduleSaveConnections();
@@ -1282,7 +1271,6 @@ export class HttpgdViewer implements PlotViewer {
         for (const id of changed ?? []) {
             if (incoming.has(id)) {
                 this.stalePlots.add(id);
-                this.failedPlots.delete(id);
             }
         }
         const refreshIds = [...incoming].filter((id) => {
@@ -1291,14 +1279,14 @@ export class HttpgdViewer implements PlotViewer {
             if (hidden.has(id) && !existing.has(id)) {
                 return false;
             }
-            // A closed device must not be retried on every other device's update.
-            // Retry on content changes, reactivation, reconnect, explicit refresh
-            // or when the plot is focused.
+            // A failed or changed plot of an inactive device waits for its next
+            // content change, focus or resize, not every other device's update.
             if (
-                this.failedPlots.has(id) &&
-                !this.api.isActive(id) &&
+                this.stalePlots.has(id) &&
                 !force &&
-                !(changed === undefined && id === this.activePlot)
+                changed &&
+                !changed.has(id) &&
+                !this.api.isActive(id)
             ) {
                 return false;
             }
@@ -1323,17 +1311,6 @@ export class HttpgdViewer implements PlotViewer {
                 ),
             ),
         );
-        const vanished = new Set<string>();
-        await Promise.all(
-            results.map(async (result, index) => {
-                if (
-                    result.status === 'rejected' &&
-                    (await this.vanished(refreshIds[index], result.reason))
-                ) {
-                    vanished.add(refreshIds[index]);
-                }
-            }),
-        );
         if (!this.canRefresh || generation !== this.requestGeneration) {
             return;
         }
@@ -1344,17 +1321,8 @@ export class HttpgdViewer implements PlotViewer {
                 refreshed.set(id, result.value);
                 this.stalePlots.delete(id);
                 this.failedPlots.delete(id);
-            } else if (vanished.has(id)) {
-                // Removed in R since the snapshot: drop it without an error.
-                incoming.delete(id);
-                existing.delete(id);
-                this.stalePlots.delete(id);
-                this.failedPlots.delete(id);
             } else {
-                if (!this.failedPlots.has(id)) {
-                    this.reportRefreshError(result.reason);
-                }
-                this.failedPlots.add(id);
+                this.renderFailed(id, result.reason);
             }
         });
         // Preserve cached failures, omit unavailable uncached plots, and commit
@@ -1429,21 +1397,15 @@ export class HttpgdViewer implements PlotViewer {
         this.postWebviewMessage(msg);
     }
 
-    /** A 404 for a plot httpgd no longer lists. httpgd also answers 404 when it
-     * cannot render a plot it still lists. */
-    private async vanished(id: string, error: unknown): Promise<boolean> {
-        if (httpgdStatus(error) !== 404) {
-            return false;
+    /** Keeps the last drawing, retries later and reports once until a render
+     * succeeds. Removal comes only from the device's /plots snapshot. */
+    private renderFailed(id: string, error: unknown): void {
+        this.stalePlots.add(id);
+        const aborted = error instanceof Error && error.name === 'AbortError';
+        if (this.canRefresh && !aborted && !this.failedPlots.has(id)) {
+            this.failedPlots.add(id);
+            this.reportRefreshError(error);
         }
-        try {
-            if (await this.api.isListed(id)) {
-                return false;
-            }
-        } catch {
-            return false;
-        }
-        this.api.forgetPlot(id);
-        return true;
     }
 
     protected async getPlotContent(
