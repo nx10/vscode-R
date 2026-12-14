@@ -1,6 +1,10 @@
 import * as assert from 'node:assert/strict';
 import * as sinon from 'sinon';
-import { HttpgdClient, HttpgdPlotsResponse } from '../../plotViewer/httpgdClient';
+import {
+    HttpgdClient,
+    HttpgdPlotsResponse,
+    HttpgdVersionError,
+} from '../../plotViewer/httpgdClient';
 import { HttpgdDevices } from '../../plotViewer/httpgdDevices';
 
 suite('httpgd session history', () => {
@@ -9,6 +13,7 @@ suite('httpgd session history', () => {
     let clients: HttpgdClient[];
     let updates: Map<HttpgdClient, (snapshot: HttpgdPlotsResponse) => void>;
     let unavailable: Map<HttpgdClient, () => void>;
+    let versionErrors: Map<HttpgdClient, (error: HttpgdVersionError) => void>;
     let bytes: sinon.SinonStub;
     let remove: sinon.SinonStub;
     let disconnect: sinon.SinonStub;
@@ -18,6 +23,13 @@ suite('httpgd session history', () => {
         clients = [];
         updates = new Map();
         unavailable = new Map();
+        versionErrors = new Map();
+        sandbox.stub(HttpgdClient.prototype, 'onVersionError').callsFake(function (
+            this: HttpgdClient,
+            callback,
+        ) {
+            versionErrors.set(this, callback);
+        });
         sandbox.stub(HttpgdClient.prototype, 'onUnavailable').callsFake(function (
             this: HttpgdClient,
             callback,
@@ -206,6 +218,41 @@ suite('httpgd session history', () => {
             session.getPlots().map(({ id }) => id),
             ids.slice(1),
         );
+    });
+
+    test('checks with the server whether a plot is still listed', async () => {
+        publish(0, ['1', '2']);
+        await session.addDevice('http://localhost:1235', 'second');
+        publish(1, ['1']);
+        const ids = session.getPlots().map(({ id }) => id);
+        const list = sandbox.stub(HttpgdClient.prototype, 'listPlots');
+        list.callsFake(function (this: HttpgdClient) {
+            // Like the client: the fresh snapshot reaches listeners first.
+            const plots = [{ id: '1' }];
+            updates.get(this)!({ state: { upid: 2, hsize: plots.length, active: true }, plots });
+            return Promise.resolve(plots);
+        });
+        assert.equal(await session.isListed(ids[2]), true);
+        assert.equal(await session.isListed(ids[1]), false);
+        // The snapshot already dropped it.
+        assert.deepEqual(
+            session.getPlots().map(({ id }) => id),
+            [ids[0], ids[2]],
+        );
+        assert.equal(await session.isListed('unknown'), false);
+    });
+
+    test('a device refused for its httpgd version keeps its plots and is reported', () => {
+        publish(0, ['1']);
+        const reported: string[] = [];
+        session.onVersionError((error) => reported.push(error.message));
+        versionErrors.get(clients[0])!(new HttpgdVersionError('httpgd 2.1.4'));
+        assert.deepEqual(reported, [
+            'The httpgd plot viewer requires httpgd >= 3.0.0 (found 2.1.4). Update httpgd to use it.',
+        ]);
+        const [{ id }] = session.getPlots();
+        assert.equal(session.isAvailable(id), false);
+        assert.equal(session.isLive(id), false);
     });
 
     test('restores aliases for unavailable devices without confusing colliding raw IDs', async () => {

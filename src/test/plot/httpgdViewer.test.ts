@@ -2,8 +2,18 @@ import * as assert from 'assert';
 import * as path from 'path';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
-import { HttpgdClient, HttpgdHttpError, HttpgdPlotResponse } from '../../plotViewer/httpgdClient';
-import { HttpgdManager, HttpgdViewer, plotHtml } from '../../plotViewer/httpgdViewer';
+import {
+    HttpgdClient,
+    HttpgdHttpError,
+    HttpgdPlotResponse,
+    HttpgdVersionError,
+} from '../../plotViewer/httpgdClient';
+import {
+    HttpgdManager,
+    HttpgdViewer,
+    plotHtml,
+    plotRequestSize,
+} from '../../plotViewer/httpgdViewer';
 import type { HttpgdPlot } from '../../plotViewer/httpgdTypes';
 import { mockExtensionContext } from '../common/mockvscode';
 import * as util from '../../util';
@@ -496,10 +506,132 @@ suite('httpgd viewer requests', () => {
         sinon.assert.calledOnce(render);
     });
 
+    test('keeps HiDPI requests within httpgd limits by lowering the pixel ratio', async () => {
+        assert.deepStrictEqual(plotRequestSize(800, 600, 1, 2), {
+            width: 1600,
+            height: 1200,
+            zoom: 2,
+        });
+        // A side over 10000 px.
+        assert.deepStrictEqual(plotRequestSize(6000, 1000, 1, 2), {
+            width: 10000,
+            height: 1667,
+            zoom: 10000 / 6000,
+        });
+        // An area over 50 MP: both sides shrink, the aspect stays.
+        const area = plotRequestSize(5000, 5000, 1, 3);
+        assert.ok(area.width * area.height <= 50_000_000);
+        assert.strictEqual(area.width, area.height);
+        assert.ok(Math.abs(area.width / area.zoom - 5000) < 1);
+        // zoom times the pixel ratio over 100.
+        assert.deepStrictEqual(plotRequestSize(800, 600, 80, 2), {
+            width: 1000,
+            height: 750,
+            zoom: 100,
+        });
+        for (const [w, h, zoom, dpr] of [
+            [9999, 9999, 1, 4],
+            [12000, 30, 0.1, 1.25],
+            [3333, 7777, 0.3, 2.5],
+            [1, 1, 200, 3],
+        ]) {
+            const size = plotRequestSize(w, h, zoom, dpr);
+            assert.ok(size.width >= 1 && size.width <= 10000, `${w}x${h}`);
+            assert.ok(size.height >= 1 && size.height <= 10000, `${w}x${h}`);
+            assert.ok(size.width * size.height <= 50_000_000, `${w}x${h}`);
+            assert.ok(size.zoom >= 0.01 && size.zoom <= 100, `${w}x${h}`);
+        }
+
+        const viewer = autoViewer(false);
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(pngPlot());
+        await viewer.resize(6000, 4000, 2);
+        await viewer.receivePlots(['1']);
+        const request = render.lastCall.args[0];
+        assert.ok(request.width! * request.height! <= 50_000_000);
+        assert.ok(Math.abs(request.width! / request.zoom! - 6000) < 1);
+        // The plot keeps the view's pixel ratio, so it is not rendered again.
+        assert.strictEqual(viewer.plots[0].dpr, 2);
+        render.resetHistory();
+        await viewer.receivePlots(['1'], new Set());
+        sinon.assert.notCalled(render);
+    });
+
+    test('a 404 for a plot httpgd still lists keeps the drawing and reports once', async () => {
+        const viewer = autoViewer(false);
+        const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
+        const forget = sandbox.spy(viewer.api, 'forgetPlot');
+        const listed = sandbox.stub(viewer.api, 'isListed').resolves(true);
+        let failing = false;
+        let svg = '<svg>a</svg>';
+        const render = sandbox
+            .stub(viewer.api, 'getPlot')
+            .callsFake(({ id }) =>
+                id === '2' && failing
+                    ? Promise.reject(new HttpgdHttpError(404))
+                    : Promise.resolve(svgPlot(svg)),
+            );
+        await viewer.receivePlots(['1', '2']);
+        const drawings = () => viewer.plots.map((plot) => [plot.id, plot.data]);
+        assert.deepStrictEqual(drawings(), [
+            ['1', '<svg>a</svg>'],
+            ['2', '<svg>a</svg>'],
+        ]);
+
+        // httpgd could not render it (e.g. a failed replay): one error, nothing dropped.
+        failing = true;
+        await viewer.receivePlots(['1', '2'], new Set(['2']));
+        await viewer.resize(900, 600, 1);
+        await viewer.resize(950, 600, 1);
+        // Updates without new content keep it failed; new content reports again.
+        await viewer.receivePlots(['1', '2'], new Set());
+        sinon.assert.calledWithExactly(render, sinon.match({ id: '2', width: 950 }));
+        sinon.assert.calledWithExactly(listed, '2');
+        sinon.assert.notCalled(forget);
+        assert.deepStrictEqual(drawings(), [
+            ['1', '<svg>a</svg>'],
+            ['2', '<svg>a</svg>'],
+        ]);
+        sinon.assert.calledOnce(errors);
+
+        // It renders again in place, not as a new plot at the end.
+        failing = false;
+        svg = '<svg>b</svg>';
+        await viewer.receivePlots(['1', '2'], new Set(['2']));
+        assert.deepStrictEqual(drawings(), [
+            ['1', '<svg>a</svg>'],
+            ['2', '<svg>b</svg>'],
+        ]);
+        assert.strictEqual(viewer.activePlot, '2');
+        // A later failure is new again.
+        failing = true;
+        await assert.rejects(viewer.resize(800, 600, 1), /404/);
+        sinon.assert.calledWithExactly(render, sinon.match({ id: '2', width: 800 }));
+    });
+
+    test('an httpgd older than 3.0.0 is reported once with the update message', () => {
+        const listeners: Array<(error: HttpgdVersionError) => void> = [];
+        sandbox
+            .stub(HttpgdClient.prototype, 'onVersionError')
+            .callsFake((listener) => void listeners.push(listener));
+        const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
+        const viewer = autoViewer(false);
+        viewer.addDevice('http://localhost:1235');
+        assert.strictEqual(listeners.length, 2);
+        for (const listener of listeners) {
+            listener(new HttpgdVersionError('httpgd 2.1.4'));
+        }
+        sinon.assert.calledOnce(errors);
+        assert.strictEqual(
+            errors.firstCall.args[0],
+            'The httpgd plot viewer requires httpgd >= 3.0.0 (found 2.1.4). Update httpgd to use it.',
+        );
+    });
+
     test('a plot that vanished from httpgd is dropped without an error', async () => {
         const viewer = autoViewer(false);
         const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
         const forget = sandbox.spy(viewer.api, 'forgetPlot');
+        sandbox.stub(viewer.api, 'isListed').resolves(false);
         const render = sandbox.stub(viewer.api, 'getPlot').resolves(svgPlot());
         render.withArgs(sinon.match({ id: '2' })).rejects(new HttpgdHttpError(404));
         await viewer.receivePlots(['1', '2', '3']);

@@ -5,6 +5,7 @@ import {
     HttpgdPlotResponse,
     HttpgdPlotsResponse,
     HttpgdRendererResponse,
+    HttpgdVersionError,
 } from './httpgdClient';
 
 interface Device {
@@ -49,6 +50,7 @@ export class HttpgdDevices {
             orderChanged: boolean,
         ) => void
     >();
+    private versionListeners = new Set<(error: HttpgdVersionError) => void>();
 
     constructor(
         origin: string,
@@ -111,6 +113,18 @@ export class HttpgdDevices {
             device.available = false;
             device.active = false;
             device.live = false;
+        });
+        device.client.onVersionError((error) => {
+            if (this.devices.get(origin) !== device) {
+                return;
+            }
+            // Keep its retained drawings; the client no longer polls.
+            device.available = false;
+            device.active = false;
+            device.live = false;
+            for (const listener of this.versionListeners) {
+                listener(error);
+            }
         });
         if (this.connected) {
             await device.client.connect();
@@ -264,6 +278,10 @@ export class HttpgdDevices {
         this.listeners.add(listener);
     }
 
+    onVersionError(listener: (error: HttpgdVersionError) => void): void {
+        this.versionListeners.add(listener);
+    }
+
     async connect(): Promise<void> {
         this.connected = true;
         // Start every connection even if one retained device has been closed in R.
@@ -344,6 +362,17 @@ export class HttpgdDevices {
     async removePlot(request: { id: string }): Promise<void> {
         const target = this.target(request.id);
         await target.device.client.removePlot({ id: target.id });
+    }
+
+    /** Asks the plot's server for its plots now. False once it no longer lists
+     * the plot; the snapshot has then already removed it from the timeline. */
+    async isListed(id: string): Promise<boolean> {
+        const target = this.targets.get(id);
+        if (!target) {
+            return false;
+        }
+        const plots = await target.device.client.listPlots();
+        return plots.some((plot) => plot.id === target.id);
     }
 
     forgetPlot(id: string): void {

@@ -55,7 +55,7 @@ export const HTTPGD_MIN_VERSION = '3.0.0';
 export class HttpgdVersionError extends Error {
     constructor(version: string) {
         super(
-            `The plot viewer requires httpgd >= ${HTTPGD_MIN_VERSION} (found ${version}). Update httpgd in R.`,
+            `The httpgd plot viewer requires httpgd >= ${HTTPGD_MIN_VERSION} (found ${version.replace(/^httpgd /, '')}). Update httpgd to use it.`,
         );
         this.name = 'HttpgdVersionError';
     }
@@ -109,6 +109,7 @@ export class HttpgdClient {
     private unavailable = false;
     private readonly listeners = new Set<(value: HttpgdPlotsResponse) => void>();
     private readonly unavailableListeners = new Set<() => void>();
+    private readonly versionListeners = new Set<(error: HttpgdVersionError) => void>();
 
     constructor(host: string, token?: string, options: ClientOptions = {}) {
         this.base = new URL(host.includes('://') ? host : `http://${host}`);
@@ -128,10 +129,10 @@ export class HttpgdClient {
             await this.loadRenderers();
             await this.refreshPlots();
         } catch (error) {
-            if (error instanceof HttpgdVersionError) {
-                this.disconnect();
+            if (!(error instanceof HttpgdVersionError)) {
+                throw error;
             }
-            throw error;
+            this.refuse(error);
         } finally {
             if (this.controller && !this.controller.signal.aborted) {
                 this.openWebSocket();
@@ -153,6 +154,27 @@ export class HttpgdClient {
 
     public onUnavailable(listener: () => void): void {
         this.unavailableListeners.add(listener);
+    }
+
+    /** The server is older than httpgd 3.0.0; the client has disconnected. */
+    public onVersionError(listener: (error: HttpgdVersionError) => void): void {
+        this.versionListeners.add(listener);
+    }
+
+    private refuse(error: HttpgdVersionError): void {
+        this.disconnect();
+        for (const listener of this.versionListeners) {
+            listener(error);
+        }
+    }
+
+    /** Fetches /plots now and returns the server's current plot IDs. */
+    public async listPlots(): Promise<HttpgdIdResponse[]> {
+        if (!this.controller) {
+            throw new Error('httpgd is not connected');
+        }
+        await this.refreshPlots();
+        return this.getPlots();
     }
 
     public getPlots(): HttpgdIdResponse[] {
@@ -399,7 +421,7 @@ export class HttpgdClient {
             }
         } catch (error) {
             if (error instanceof HttpgdVersionError) {
-                this.disconnect();
+                this.refuse(error);
                 return;
             }
             delay = this.retryInterval;

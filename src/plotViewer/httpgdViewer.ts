@@ -540,6 +540,43 @@ function plotKind(response: HttpgdPlotResponse): HttpgdPlotKind {
     throw new Error(`Unexpected httpgd plot format: ${format}`);
 }
 
+// httpgd 3 /plot limits (src/httpgd_webserver.cpp); larger requests get 400.
+const PLOT_SIZE_MAX = 10000;
+const PLOT_AREA_MAX = 50_000_000;
+const PLOT_ZOOM_MIN = 0.01;
+const PLOT_ZOOM_MAX = 100;
+
+/** The /plot size for a CSS-pixel view: device pixels, with the pixel ratio
+ * lowered as needed to stay within httpgd's limits. The device size
+ * (width / zoom) and so the layout do not change. */
+export function plotRequestSize(
+    width: number,
+    height: number,
+    zoom: number,
+    dpr: number,
+): { width: number; height: number; zoom: number } {
+    const scale = Math.min(
+        dpr,
+        PLOT_SIZE_MAX / width,
+        PLOT_SIZE_MAX / height,
+        Math.sqrt(PLOT_AREA_MAX / (width * height)),
+        PLOT_ZOOM_MAX / zoom,
+    );
+    const pixels = (size: number, round: (value: number) => number) =>
+        Math.min(PLOT_SIZE_MAX, Math.max(1, round(size * scale)));
+    let w = pixels(width, Math.round);
+    let h = pixels(height, Math.round);
+    if (w * h > PLOT_AREA_MAX) {
+        w = pixels(width, Math.floor);
+        h = pixels(height, Math.floor);
+    }
+    return {
+        width: w,
+        height: h,
+        zoom: Math.min(PLOT_ZOOM_MAX, Math.max(PLOT_ZOOM_MIN, zoom * scale)),
+    };
+}
+
 /** Markup for the webview. PNGs come at device pixels and are shown at the plot's CSS size. */
 export function plotHtml(plot: HttpgdPlot<string>): string {
     return plot.kind === 'png'
@@ -568,6 +605,7 @@ export class HttpgdViewer implements PlotViewer {
     private changedPlots = new Set<string>();
     private stalePlots = new Set<string>();
     private failedPlots = new Set<string>();
+    private versionErrorShown = false;
     private pendingReveal = false;
     private retainedPlotOrder?: HttpgdPlotReference[];
     private retainedPlots: HttpgdPlot<string>[] = [];
@@ -705,6 +743,12 @@ export class HttpgdViewer implements PlotViewer {
             void this.refreshPlotsDelayed(plots, false, false, restoring, changed).catch((err) => {
                 this.reportRefreshError(err);
             });
+        });
+        this.api.onVersionError((error) => {
+            if (this.canRefresh && !this.versionErrorShown) {
+                this.versionErrorShown = true;
+                void vscode.window.showErrorMessage(error.message);
+            }
         });
         const conf = config();
         this.customOverwriteCssPath = conf.get('plot.customStyleOverwrites', '');
@@ -1102,16 +1146,27 @@ export class HttpgdViewer implements PlotViewer {
         try {
             plt = await this.getPlotContent(id, this.viewWidth, this.viewHeight, this.zoom);
         } catch (error) {
-            if (httpgdStatus(error) === 404) {
-                // Removed in R since the last snapshot.
-                this.api.forgetPlot(id);
+            if (await this.vanished(id, error)) {
                 return;
             }
+            if (
+                !this.canRefresh ||
+                generation !== this.requestGeneration ||
+                (error instanceof Error && error.name === 'AbortError')
+            ) {
+                throw error;
+            }
+            // Keep the retained drawing and report a plot's failure once.
+            if (this.failedPlots.has(id)) {
+                return;
+            }
+            this.failedPlots.add(id);
             throw error;
         }
         if (!this.canRefresh || generation !== this.requestGeneration) {
             return;
         }
+        this.failedPlots.delete(id);
         this.setPlots(this.retainedPlots.map((plot) => (plot.id === id ? plt : plot)));
         this.parent.scheduleSaveConnections();
         this.updatePlot(plt);
@@ -1262,6 +1317,17 @@ export class HttpgdViewer implements PlotViewer {
                 ),
             ),
         );
+        const vanished = new Set<string>();
+        await Promise.all(
+            results.map(async (result, index) => {
+                if (
+                    result.status === 'rejected' &&
+                    (await this.vanished(refreshIds[index], result.reason))
+                ) {
+                    vanished.add(refreshIds[index]);
+                }
+            }),
+        );
         if (!this.canRefresh || generation !== this.requestGeneration) {
             return;
         }
@@ -1272,13 +1338,12 @@ export class HttpgdViewer implements PlotViewer {
                 refreshed.set(id, result.value);
                 this.stalePlots.delete(id);
                 this.failedPlots.delete(id);
-            } else if (httpgdStatus(result.reason) === 404) {
+            } else if (vanished.has(id)) {
                 // Removed in R since the snapshot: drop it without an error.
                 incoming.delete(id);
                 existing.delete(id);
                 this.stalePlots.delete(id);
                 this.failedPlots.delete(id);
-                this.api.forgetPlot(id);
             } else {
                 if (!this.failedPlots.has(id)) {
                     this.reportRefreshError(result.reason);
@@ -1358,6 +1423,23 @@ export class HttpgdViewer implements PlotViewer {
         this.postWebviewMessage(msg);
     }
 
+    /** A 404 for a plot httpgd no longer lists: the fresh snapshot has dropped
+     * it. httpgd also answers 404 when it cannot render a plot it still lists. */
+    private async vanished(id: string, error: unknown): Promise<boolean> {
+        if (httpgdStatus(error) !== 404) {
+            return false;
+        }
+        try {
+            if (await this.api.isListed(id)) {
+                return false;
+            }
+        } catch {
+            return false;
+        }
+        this.api.forgetPlot(id);
+        return true;
+    }
+
     protected async getPlotContent(
         id: HttpgdPlotId,
         width: number,
@@ -1383,9 +1465,7 @@ export class HttpgdViewer implements PlotViewer {
                 id,
                 renderer,
                 ...(renderer === 'auto' ? { inline: true } : {}),
-                width: Math.max(1, Math.round(width * dpr)),
-                height: Math.max(1, Math.round(height * dpr)),
-                zoom: zoom * dpr,
+                ...plotRequestSize(width, height, zoom, dpr),
             });
         } catch (error) {
             if (cached && isConnectionError(error)) {

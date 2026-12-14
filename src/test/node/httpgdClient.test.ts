@@ -55,6 +55,7 @@ suite('Internal httpgd client', () => {
     let storedSize: boolean;
     let removeStatuses: number[];
     let serverVersion: string | undefined;
+    let failRenderers: boolean;
     const binary = Buffer.from([0, 255, 128, 13, 10]);
 
     setup(async () => {
@@ -68,6 +69,7 @@ suite('Internal httpgd client', () => {
         storedSize = false;
         removeStatuses = [];
         serverVersion = undefined;
+        failRenderers = false;
         TestWebSocket.instances = [];
         globalThis.WebSocket = TestWebSocket as unknown as typeof WebSocket;
         server = createServer((request, response) => {
@@ -94,6 +96,9 @@ suite('Internal httpgd client', () => {
                         ),
                     );
                 }
+            } else if (url.pathname === '/renderers' && failRenderers) {
+                response.writeHead(500);
+                response.end();
             } else if (url.pathname === '/renderers') {
                 response.end(
                     JSON.stringify({
@@ -516,11 +521,13 @@ suite('Internal httpgd client', () => {
         );
     });
     test('refuses httpgd 2.x and stops polling it', async () => {
+        const refused: string[] = [];
+        client.onVersionError((error) => refused.push(error.message));
         serverVersion = 'httpgd 2.1.4';
-        await assert.rejects(
-            client.connect(),
-            /requires httpgd >= 3\.0\.0 \(found httpgd 2\.1\.4\)/,
-        );
+        await client.connect();
+        assert.deepStrictEqual(refused, [
+            'The httpgd plot viewer requires httpgd >= 3.0.0 (found 2.1.4). Update httpgd to use it.',
+        ]);
         const count = requests.length;
         await new Promise((resolve) => setTimeout(resolve, 100));
         assert.strictEqual(requests.length, count);
@@ -529,6 +536,29 @@ suite('Internal httpgd client', () => {
         serverVersion = 'httpgd 3.0.0';
         await client.connect();
         assert.deepStrictEqual(client.getPlots(), [{ id: '1' }]);
+        assert.strictEqual(refused.length, 1);
+    });
+    test('reports an httpgd 2.x found while polling after a failed connect', async () => {
+        const refused: string[] = [];
+        client.onVersionError((error) => refused.push(error.message));
+        failRenderers = true;
+        await assert.rejects(client.connect(), /500/);
+        serverVersion = 'httpgd 2.1.4';
+        failRenderers = false;
+        await until(() => refused.length > 0);
+        assert.match(refused[0], /found 2\.1\.4/);
+        const count = requests.length;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        assert.strictEqual(requests.length, count);
+        assert.strictEqual(refused.length, 1);
+    });
+    test('lists plots on demand and refuses to while disconnected', async () => {
+        await client.connect();
+        ids = ['1', '2'];
+        assert.deepStrictEqual(await client.listPlots(), [{ id: '1' }, { id: '2' }]);
+        assert.deepStrictEqual(notifications.at(-1), ['1', '2']);
+        client.disconnect();
+        await assert.rejects(client.listPlots(), /not connected/);
     });
     test('rejects malformed protocol responses and recovers on polling', async () => {
         invalidPlots = true;
