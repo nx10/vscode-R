@@ -39,7 +39,7 @@ runs:
           message("Loading plot test dependency: ", package)
           loadNamespace(package)
         }
-        stopifnot(packageVersion("httpgd") >= "2.0.1")
+        stopifnot(packageVersion("httpgd") >= "3.0.0")
       shell: Rscript {0}
     - name: Compile test files
       run: pnpm run clean && pnpm exec tsc
