@@ -605,6 +605,8 @@ export class HttpgdViewer implements PlotViewer {
     private changedPlots = new Set<string>();
     private stalePlots = new Set<string>();
     private failedPlots = new Set<string>();
+    // Retained drawings getPlotContent returned without fetching.
+    private unfetched = new WeakSet<HttpgdPlot<string>>();
     private versionErrorShown = false;
     private pendingReveal = false;
     private retainedPlotOrder?: HttpgdPlotReference[];
@@ -1154,8 +1156,7 @@ export class HttpgdViewer implements PlotViewer {
         if (!this.canRefresh || generation !== this.requestGeneration) {
             return;
         }
-        this.stalePlots.delete(id);
-        this.failedPlots.delete(id);
+        this.rendered(plt);
         this.setPlots(this.retainedPlots.map((plot) => (plot.id === id ? plt : plot)));
         this.parent.scheduleSaveConnections();
         this.updatePlot(plt);
@@ -1319,8 +1320,7 @@ export class HttpgdViewer implements PlotViewer {
             const id = refreshIds[index];
             if (result.status === 'fulfilled') {
                 refreshed.set(id, result.value);
-                this.stalePlots.delete(id);
-                this.failedPlots.delete(id);
+                this.rendered(result.value);
             } else {
                 this.renderFailed(id, result.reason);
             }
@@ -1397,6 +1397,14 @@ export class HttpgdViewer implements PlotViewer {
         this.postWebviewMessage(msg);
     }
 
+    /** A retained drawing stays stale until one is actually fetched. */
+    private rendered(plot: HttpgdPlot<string>): void {
+        if (!this.unfetched.has(plot)) {
+            this.stalePlots.delete(plot.id);
+            this.failedPlots.delete(plot.id);
+        }
+    }
+
     /** Keeps the last drawing, retries later and reports once until a render
      * succeeds. Removal comes only from the device's /plots snapshot. */
     private renderFailed(id: string, error: unknown): void {
@@ -1419,10 +1427,17 @@ export class HttpgdViewer implements PlotViewer {
         const dpr = this.viewDpr;
         // A drawing that cannot be rendered now is shown scaled, and rendered
         // again once its server answers.
-        const retained = (plot: HttpgdPlot<string>): HttpgdPlot<string> =>
-            plot.width === width && plot.height === height && plot.zoom === zoom && plot.dpr === dpr
-                ? plot
-                : { ...plot, width, height, zoom, dpr, storedSize: true };
+        const retained = (plot: HttpgdPlot<string>): HttpgdPlot<string> => {
+            const result =
+                plot.width === width &&
+                plot.height === height &&
+                plot.zoom === zoom &&
+                plot.dpr === dpr
+                    ? plot
+                    : { ...plot, width, height, zoom, dpr, storedSize: true };
+            this.unfetched.add(result);
+            return result;
+        };
         if (cached && !this.api.isLive(id)) {
             return retained(cached);
         }

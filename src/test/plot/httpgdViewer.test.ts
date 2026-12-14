@@ -487,6 +487,29 @@ suite('httpgd viewer requests', () => {
         );
     });
 
+    test('a theme toggle while reconnecting renders PNG plots as SVG once live', async () => {
+        const viewer = autoViewer(false);
+        sandbox.stub(viewer.api, 'getPlots').returns([{ id: '1' }, { id: '2' }]);
+        const render = sandbox.stub(viewer.api, 'getPlot').resolves(pngPlot());
+        await viewer.receivePlots(['1', '2']);
+        const live = sandbox.stub(viewer.api, 'isLive').returns(false);
+        render.resetHistory();
+        render.resolves(svgPlot());
+        viewer.toggleStyle(true);
+        await viewer.receivePlots(['1', '2'], new Set());
+        sinon.assert.notCalled(render);
+
+        // The first snapshot after reconnecting has no new content.
+        live.returns(true);
+        await viewer.receivePlots(['1', '2'], new Set());
+        sinon.assert.calledTwice(render);
+        assert.ok(render.getCalls().every((call) => call.args[0].renderer === 'svgp'));
+        assert.deepStrictEqual(
+            viewer.plots.map((plot) => plot.kind),
+            ['svg', 'svg'],
+        );
+    });
+
     test('a stored-size response is rendered again on the next update', async () => {
         const viewer = autoViewer(false);
         let busy = true;
