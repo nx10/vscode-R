@@ -1,4 +1,6 @@
 import * as assert from 'assert';
+import { createServer } from 'http';
+import type { AddressInfo } from 'net';
 import * as path from 'path';
 import * as sinon from 'sinon';
 import * as vscode from 'vscode';
@@ -606,6 +608,95 @@ suite('httpgd viewer requests', () => {
         failing = true;
         await assert.rejects(viewer.resize(800, 600, 1), /404/);
         sinon.assert.calledWithExactly(render, sinon.match({ id: '2', width: 800 }));
+    });
+
+    test('a plot httpgd lists but cannot render is not requested in a loop', async () => {
+        const requests: string[] = [];
+        const server = createServer((request, response) => {
+            const url = new URL(request.url ?? '/', 'http://localhost');
+            requests.push(url.pathname + url.search);
+            const state = { upid: 1, hsize: 2, active: true };
+            const json = (value: unknown) => {
+                response.setHeader('Content-Type', 'application/json');
+                response.end(JSON.stringify(value));
+            };
+            if (url.pathname === '/info') {
+                json({ id: 'server', version: 'httpgd 3.0.0' });
+            } else if (url.pathname === '/renderers') {
+                json({ renderers: [{ id: 'svgp', name: 'SVG', ext: '.svg', descr: 'SVG' }] });
+            } else if (url.pathname === '/state') {
+                json(state);
+            } else if (url.pathname === '/plots') {
+                json({ state, plots: [{ id: '1' }, { id: '2' }] });
+            } else if (url.pathname === '/plot' && url.searchParams.get('id') === '1') {
+                response.setHeader('Content-Type', 'image/svg+xml');
+                response.setHeader('X-Httpgd-Renderer', 'svgp');
+                response.end('<svg>1</svg>');
+            } else {
+                response.writeHead(404);
+                response.end();
+            }
+        });
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        try {
+            connect.callThrough();
+            const errors = sandbox.stub(vscode.window, 'showErrorMessage').resolves();
+            const viewer = new AutoViewer(`127.0.0.1:${(server.address() as AddressInfo).port}`, {
+                ...manager.viewerOptions,
+                stripStyles: false,
+                refreshTimeoutLength: 10,
+            });
+            manager.registerViewer(viewer);
+            const plotRequests = () => requests.filter((url) => url.startsWith('/plot?')).length;
+            const deadline = Date.now() + 5000;
+            while (
+                !(viewer.plots.length && requests.includes('/plots') && plotRequests() >= 2) &&
+                Date.now() < deadline
+            ) {
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            assert.deepStrictEqual(
+                viewer.plots.map(({ id }) => id),
+                ['1'],
+            );
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            const count = requests.filter((url) => url.startsWith('/plot?id=2')).length;
+            assert.ok(count >= 1 && count <= 2, `requested plot 2 ${count} times`);
+            assert.ok(plotRequests() <= 4, `${plotRequests()} /plot requests`);
+            assert.ok(requests.filter((url) => url === '/plots').length <= 4);
+            // It stays in the timeline and the error is shown once.
+            assert.ok(viewer.api.getPlots().some(({ id }) => id === '2'));
+            sinon.assert.calledOnce(errors);
+        } finally {
+            server.closeAllConnections();
+            await new Promise((resolve) => server.close(resolve));
+        }
+    });
+
+    test('focusing a plot of an inactive device retries a failed resize', async () => {
+        const viewer = autoViewer(false);
+        sandbox.stub(vscode.window, 'showErrorMessage').resolves();
+        sandbox.stub(viewer.api, 'isActive').callsFake((id) => id !== '1');
+        sandbox.stub(viewer.api, 'getPlots').returns([{ id: '1' }, { id: '2' }]);
+        let busy = false;
+        const render = sandbox
+            .stub(viewer.api, 'getPlot')
+            .callsFake(({ id }) =>
+                id === '1' && busy
+                    ? Promise.reject(new HttpgdHttpError(503))
+                    : Promise.resolve(svgPlot()),
+            );
+        await viewer.receivePlots(['1', '2']);
+        await viewer.focusPlot('1');
+        busy = true;
+        await assert.rejects(viewer.resize(900, 600, 1), /503/);
+        assert.strictEqual(viewer.plots[0].width, 800);
+        busy = false;
+        await viewer.focusPlot('2');
+        render.resetHistory();
+        await viewer.focusPlot('1');
+        sinon.assert.calledWithExactly(render, sinon.match({ id: '1', width: 900 }));
+        assert.strictEqual(viewer.plots[0].width, 900);
     });
 
     test('an httpgd older than 3.0.0 is reported once with the update message', () => {

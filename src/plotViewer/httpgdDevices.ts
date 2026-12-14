@@ -364,8 +364,7 @@ export class HttpgdDevices {
         await target.device.client.removePlot({ id: target.id });
     }
 
-    /** Asks the plot's server for its plots now. False once it no longer lists
-     * the plot; the snapshot has then already removed it from the timeline. */
+    /** Asks the plot's server whether it still lists the plot. */
     async isListed(id: string): Promise<boolean> {
         const target = this.targets.get(id);
         if (!target) {

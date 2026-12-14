@@ -1292,8 +1292,14 @@ export class HttpgdViewer implements PlotViewer {
                 return false;
             }
             // A closed device must not be retried on every other device's update.
-            // Retry on content changes, reactivation, reconnect or explicit refresh.
-            if (this.failedPlots.has(id) && !this.api.isActive(id) && !force) {
+            // Retry on content changes, reactivation, reconnect, explicit refresh
+            // or when the plot is focused.
+            if (
+                this.failedPlots.has(id) &&
+                !this.api.isActive(id) &&
+                !force &&
+                !(changed === undefined && id === this.activePlot)
+            ) {
                 return false;
             }
             const plot = existing.get(id);
@@ -1423,8 +1429,8 @@ export class HttpgdViewer implements PlotViewer {
         this.postWebviewMessage(msg);
     }
 
-    /** A 404 for a plot httpgd no longer lists: the fresh snapshot has dropped
-     * it. httpgd also answers 404 when it cannot render a plot it still lists. */
+    /** A 404 for a plot httpgd no longer lists. httpgd also answers 404 when it
+     * cannot render a plot it still lists. */
     private async vanished(id: string, error: unknown): Promise<boolean> {
         if (httpgdStatus(error) !== 404) {
             return false;

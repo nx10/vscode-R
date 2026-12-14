@@ -225,21 +225,18 @@ suite('httpgd session history', () => {
         await session.addDevice('http://localhost:1235', 'second');
         publish(1, ['1']);
         const ids = session.getPlots().map(({ id }) => id);
-        const list = sandbox.stub(HttpgdClient.prototype, 'listPlots');
-        list.callsFake(function (this: HttpgdClient) {
-            // Like the client: the fresh snapshot reaches listeners first.
-            const plots = [{ id: '1' }];
-            updates.get(this)!({ state: { upid: 2, hsize: plots.length, active: true }, plots });
-            return Promise.resolve(plots);
-        });
+        const changes = sandbox.spy();
+        session.onPlotsChanged(changes);
+        sandbox.stub(HttpgdClient.prototype, 'listPlots').resolves([{ id: '1' }]);
         assert.equal(await session.isListed(ids[2]), true);
         assert.equal(await session.isListed(ids[1]), false);
-        // The snapshot already dropped it.
+        assert.equal(await session.isListed('unknown'), false);
+        // Checking changes nothing; the viewer forgets a vanished plot.
+        sinon.assert.notCalled(changes);
         assert.deepEqual(
             session.getPlots().map(({ id }) => id),
-            [ids[0], ids[2]],
+            ids,
         );
-        assert.equal(await session.isListed('unknown'), false);
     });
 
     test('a device refused for its httpgd version keeps its plots and is reported', () => {

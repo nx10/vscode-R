@@ -554,9 +554,12 @@ suite('Internal httpgd client', () => {
     });
     test('lists plots on demand and refuses to while disconnected', async () => {
         await client.connect();
+        const notified = notifications.length;
         ids = ['1', '2'];
         assert.deepStrictEqual(await client.listPlots(), [{ id: '1' }, { id: '2' }]);
-        assert.deepStrictEqual(notifications.at(-1), ['1', '2']);
+        // A check does not notify, so it cannot trigger the refresh that asked.
+        assert.strictEqual(notifications.length, notified);
+        assert.deepStrictEqual(client.getPlots(), [{ id: '1' }]);
         client.disconnect();
         await assert.rejects(client.listPlots(), /not connected/);
     });
